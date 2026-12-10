@@ -7,6 +7,8 @@
 //! caller can observe the deadline and stop flag. Config-gate reads are not bounded here.
 //!
 //! Refusals are keyed by the literal path, so a symlink to the same file is a different path.
+//! On Unix, stdio files opened for a spawn are closed on a detached thread when the spawn fails
+//! or is refused.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -388,7 +390,24 @@ fn bounded_on<T: Send + 'static>(
     }
 }
 
+/// Drops `value` on a detached thread, for a value whose drop can block (stdio files on a stalled
+/// mount). The caller never runs the drop itself. When reads and discards already fill
+/// [`MAX_BLOCKED_TOTAL`], the reads and discards of one of its files already fill
+/// [`MAX_BLOCKED_PER_PATH`], or no thread can start, the value is leaked instead, which keeps its
+/// descriptor or handle open until the process exits.
+///
+/// `files` names the files the value holds, so a discard counts toward [`MAX_BLOCKED_PER_PATH`] for
+/// each of them, the same as a read of that path.
+#[cfg(unix)]
+pub(crate) fn drop_detached<T: Send + 'static>(files: &[&Path], value: T) {
+    drop_detached_in(&BLOCKED, files, value);
+}
+
+/// `drop_detached` against the table `state`, so a result discarded from a call that runs against
+/// its own table is counted there.
 fn drop_detached_in<T: Send + 'static>(state: &'static Mutex<Blocked>, files: &[&Path], value: T) {
+    #[cfg(all(test, unix))]
+    testing::note_detached(std::any::type_name::<T>(), files);
     detach(files, value, state, spawn_named("fs-discard"));
 }
 
@@ -430,6 +449,8 @@ impl Drop for DiscardRelease {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// The body of `drop_detached`, with the table and the spawn passed in, so tests can run it
+/// against a table of their own.
 fn detach<T: Send + 'static>(
     files: &[&Path],
     value: T,
@@ -495,6 +516,8 @@ fn reader_ended() -> io::Error {
 pub(crate) mod testing {
     use super::*;
     use std::cell::Cell;
+    #[cfg(unix)]
+    use std::cell::RefCell;
     use std::marker::PhantomData;
 
     /// A stalled path and the gate its helper waits on. The gate opens when the [`Stall`] drops.
@@ -504,6 +527,70 @@ pub(crate) mod testing {
     thread_local! {
         /// `None`: no forced stop. `Some(n)`: the stop is seen by the check after `n` more checks.
         static FORCED_STOP: Cell<Option<u32>> = const { Cell::new(None) };
+        /// The type name and files of each value passed to [`drop_detached`] on this thread, while a
+        /// [`DetachedValues`] guard is alive.
+        #[cfg(unix)]
+        static DETACHED: RefCell<Option<Vec<Detached>>> = const { RefCell::new(None) };
+    }
+
+    /// One value passed to [`drop_detached`]: its type name and the files it holds.
+    #[cfg(unix)]
+    #[derive(Clone)]
+    pub(crate) struct Detached {
+        pub(crate) name: &'static str,
+        pub(crate) files: Vec<PathBuf>,
+    }
+
+    /// Records the values this thread passes to [`drop_detached`] until it drops. Thread-local, so
+    /// tests running beside this one do not add to it.
+    #[cfg(unix)]
+    #[must_use = "recording stops when the guard drops"]
+    pub(crate) struct DetachedValues {
+        previous: Option<Vec<Detached>>,
+        _not_send: PhantomData<*const ()>,
+    }
+
+    #[cfg(unix)]
+    impl DetachedValues {
+        /// Values detached so far, in order.
+        pub(crate) fn values(&self) -> Vec<Detached> {
+            DETACHED.with(|detached| detached.borrow().clone().unwrap_or_default())
+        }
+
+        /// Type names of the values detached so far, in order.
+        pub(crate) fn names(&self) -> Vec<&'static str> {
+            self.values().into_iter().map(|value| value.name).collect()
+        }
+    }
+
+    /// Restores whatever recording was set before, like [`ForcedStop`].
+    #[cfg(unix)]
+    impl Drop for DetachedValues {
+        fn drop(&mut self) {
+            let previous = self.previous.take();
+            DETACHED.with(|detached| *detached.borrow_mut() = previous);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn record_detached() -> DetachedValues {
+        let previous = DETACHED.with(|detached| detached.borrow_mut().replace(Vec::new()));
+        DetachedValues {
+            previous,
+            _not_send: PhantomData,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn note_detached(name: &'static str, files: &[&Path]) {
+        DETACHED.with(|detached| {
+            if let Some(values) = detached.borrow_mut().as_mut() {
+                values.push(Detached {
+                    name,
+                    files: files.iter().map(|file| file.to_path_buf()).collect(),
+                });
+            }
+        });
     }
 
     /// Ends the forced stop when dropped, restoring whatever was set before. The forced stop is
