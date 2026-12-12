@@ -8,6 +8,8 @@
 package trivy
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -90,9 +92,10 @@ func TestBuildDockerLayerPaths(t *testing.T) {
 	})
 }
 
-// TestScanDockerImageWithoutGraphDriver checks that the direct scan exports
-// an image of Docker's containerd image store, whose inspect response carries
-// no GraphDriver.
+// TestScanDockerImageWithoutGraphDriver checks that the direct scan of an
+// image of Docker's containerd image store, whose inspect response carries no
+// GraphDriver from API 1.52 and the snapshotter before, reads it through
+// readStore, and exports it when readStore is unset or fails.
 func TestScanDockerImageWithoutGraphDriver(t *testing.T) {
 	const id = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
 	imgMeta := &workloadmeta.ContainerImageMetadata{
@@ -107,9 +110,45 @@ func TestScanDockerImageWithoutGraphDriver(t *testing.T) {
 		},
 	}}
 
-	_, method, err := NewCollectorForCLI().ScanDockerImage(t.Context(), imgMeta, cl, sbom.ScanOptions{OverlayFsScan: true, Analyzers: []string{OSAnalyzers}})
+	opts := sbom.ScanOptions{OverlayFsScan: true, Analyzers: []string{OSAnalyzers}}
+	c := NewCollectorForCLI()
+
+	_, method, err := c.ScanDockerImage(t.Context(), imgMeta, cl, opts, nil)
 	assert.Equal(t, "tarball", method)
 	assert.ErrorIs(t, err, errSave)
+
+	failing := func(context.Context) (sbom.Report, error) { return nil, errors.New("no containerd image store") }
+	_, method, err = c.ScanDockerImage(t.Context(), imgMeta, cl, opts, failing)
+	assert.Equal(t, "tarball", method)
+	assert.ErrorIs(t, err, errSave)
+
+	want := &Report{}
+	report, method, err := c.ScanDockerImage(t.Context(), imgMeta, cl, opts, func(context.Context) (sbom.Report, error) { return want, nil })
+	require.NoError(t, err)
+	assert.Equal(t, "overlayfs", method)
+	assert.Same(t, want, report)
+
+	snapshotter := cl
+	snapshotter.inspect.GraphDriver = &storage.DriverData{Name: "overlayfs"}
+	report, method, err = c.ScanDockerImage(t.Context(), imgMeta, snapshotter, opts, func(context.Context) (sbom.Report, error) { return want, nil })
+	require.NoError(t, err)
+	assert.Equal(t, "overlayfs", method)
+	assert.Same(t, want, report)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, method, err = c.ScanDockerImage(ctx, imgMeta, cl, opts, func(ctx context.Context) (sbom.Report, error) { return nil, ctx.Err() })
+	assert.Equal(t, "overlayfs", method)
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+// unusedStore returns a store reader that fails t, for images that the
+// direct scan reads through their overlay2 layers.
+func unusedStore(t *testing.T) func(context.Context) (sbom.Report, error) {
+	return func(context.Context) (sbom.Report, error) {
+		t.Error("the scan of an overlay2 image read the containerd image store")
+		return nil, errors.New("unused")
+	}
 }
 
 // TestDirectScanMismatchedHistory checks that the direct scan of an image
@@ -165,12 +204,12 @@ func TestScanDockerImageUnreadableLayer(t *testing.T) {
 	opts := sbom.ScanOptions{OverlayFsScan: true, CheckDiskUsage: true, Analyzers: []string{OSAnalyzers}}
 	c := NewCollectorForCLI()
 
-	_, method, err := c.ScanDockerImage(t.Context(), imgMeta, cl, opts)
+	_, method, err := c.ScanDockerImage(t.Context(), imgMeta, cl, opts, unusedStore(t))
 	assert.Equal(t, "tarball", method)
 	assert.ErrorIs(t, err, errSave)
 
 	imgMeta.SizeBytes = 1 << 60
-	_, method, err = c.ScanDockerImage(t.Context(), imgMeta, cl, opts)
+	_, method, err = c.ScanDockerImage(t.Context(), imgMeta, cl, opts, unusedStore(t))
 	assert.Equal(t, "tarball", method)
 	assert.ErrorContains(t, err, "not enough disk space")
 	assert.NotErrorIs(t, err, errSave)

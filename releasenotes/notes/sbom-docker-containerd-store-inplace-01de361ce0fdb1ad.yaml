@@ -1,0 +1,12 @@
+---
+enhancements:
+  - |
+    Container image SBOMs of Docker hosts that keep their images in the
+    containerd image store, from Docker 27, come from an in-place scan of
+    the image layers, through containerd, in place of an export of each
+    image. The scan needs the ``SYS_ADMIN`` capability, with which it honors
+    the opaque directories of the images as their export does. The Agent
+    reads the containerd socket and the containerd data directory under the
+    host root (``HOST_ROOT``): ``/var/lib/containerd`` for a system
+    containerd, and ``/var/lib/docker/containerd/daemon`` for the containerd
+    that Docker runs itself. It exports the images where it cannot.

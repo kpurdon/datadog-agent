@@ -11,17 +11,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/DataDog/datadog-agent/comp/core/config"
 	workloadmeta "github.com/DataDog/datadog-agent/comp/core/workloadmeta/def"
 	"github.com/DataDog/datadog-agent/pkg/sbom"
 	"github.com/DataDog/datadog-agent/pkg/sbom/collectors"
 	"github.com/DataDog/datadog-agent/pkg/util/docker"
+	"github.com/DataDog/datadog-agent/pkg/util/log"
 	"github.com/DataDog/datadog-agent/pkg/util/option"
 	"github.com/DataDog/datadog-agent/pkg/util/trivy"
 
 	"github.com/moby/moby/client"
 )
+
+// errNoContainerdStore reports that the Agent has no containerd image store to
+// read a Docker image from: the daemon keeps its images with a graph driver,
+// its /info reports no containerd, or the Agent is built without containerd.
+var errNoContainerdStore = errors.New("the Docker daemon has no containerd image store")
+
+// errStoreNeedsSysAdmin reports that the Agent lacks the capability to read
+// the opaque directories of the images of the containerd image store, which
+// their export honors.
+var errStoreNeedsSysAdmin = errors.New("scanning the images of the containerd image store in place needs the SYS_ADMIN capability to honor their opaque directories")
+
+// errImageMissing reports that the containerd image store lacks an image,
+// which the daemon removed after the Agent queued its scan.
+var errImageMissing = errors.New("image missing from the containerd image store")
 
 // resultChanSize defines the result channel size
 // 1000 is already a very large default value
@@ -61,6 +77,10 @@ type Collector struct {
 	cl             client.ImageAPIClient
 	wmeta          option.Option[workloadmeta.Component]
 
+	// warnContainerdStore logs, once, that the Agent exports the images of
+	// the daemon's containerd image store.
+	warnContainerdStore sync.Once
+
 	closed bool
 }
 
@@ -98,12 +118,9 @@ func (c *Collector) Scan(ctx context.Context, request sbom.ScanRequest) sbom.Sca
 		return sbom.ScanResult{Error: fmt.Errorf("image metadata not found for image id %s: %s", imageID, err)}
 	}
 
-	report, method, err := c.trivyCollector.ScanDockerImage(
-		ctx,
-		imageMeta,
-		c.cl,
-		c.opts,
-	)
+	report, method, err := c.trivyCollector.ScanDockerImage(ctx, imageMeta, c.cl, c.opts, func(ctx context.Context) (sbom.Report, error) {
+		return c.readContainerdStore(ctx, imageMeta)
+	})
 
 	return sbom.ScanResult{
 		Error:            err,
@@ -111,6 +128,27 @@ func (c *Collector) Scan(ctx context.Context, request sbom.ScanRequest) sbom.Sca
 		ImgMeta:          imageMeta,
 		GenerationMethod: method,
 	}
+}
+
+// readContainerdStore reads imgMeta in place from the daemon's containerd
+// image store.
+func (c *Collector) readContainerdStore(ctx context.Context, imgMeta *workloadmeta.ContainerImageMetadata) (sbom.Report, error) {
+	report, err := c.scanContainerdStore(ctx, imgMeta)
+	if err == nil || ctx.Err() != nil || errors.Is(err, errNoContainerdStore) {
+		return report, err
+	}
+	log.Debugf("Unable to scan image %s in place from the containerd image store: %v", imgMeta.ID, err)
+	if errors.Is(err, errImageMissing) {
+		return report, err
+	}
+	c.warnContainerdStore.Do(func() {
+		if errors.Is(err, errStoreNeedsSysAdmin) {
+			log.Infof("Exporting the images of the Docker containerd image store for SBOM scans: %v", err)
+			return
+		}
+		log.Warnf("Exporting the images of the Docker containerd image store for SBOM scans, since the Agent cannot read them in place: %v", err)
+	})
+	return report, err
 }
 
 // Type returns the container image scan type
