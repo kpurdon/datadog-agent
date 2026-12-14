@@ -23,7 +23,7 @@ const (
 	maxPendingNewIssues = 3000
 	// maxPendingUnknownResolutions bounds the resolutions of unknown issues made while loading, which may resolve a
 	// saved issue. It is separate, so that new issues can't crowd them out. Once restored, they are dropped.
-	maxPendingUnknownResolutions = 10_000
+	maxPendingUnknownResolutions = 1000
 	// maxTakenChanges bounds the changes the worker takes at once, which bounds how long it holds pendingMu, and so
 	// how long callers can wait for it.
 	maxTakenChanges = 256

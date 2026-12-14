@@ -83,7 +83,7 @@ every issue it holds: a resolution of an unknown issue, which it neither holds, 
 resolved within the last day, changes nothing, so it is accepted and dropped. Before restore, it
 can't tell a saved issue from an unknown one, so such resolutions wait for restore, which drops
 those of issues it didn't restore, with the report of a new issue they replaced, before the worker
-starts. While waiting, they have a bound of their own, 10000, so that new issues can't crowd them out;
+starts. While waiting, they have a bound of their own, 1000, so that new issues can't crowd them out;
 one that replaces a pending report counts against the report's issue type limit instead. A repeated pending resolution adds nothing.
 Retrying the resolution of an issue resolved within the last day, to recover a lost notification,
 isn't bounded, and sends the resolution again. Egress, which sends resolutions to
