@@ -1661,23 +1661,24 @@ func TestFullBoundsReopenOnceApplied(t *testing.T) {
 	}
 }
 
-// TestReportAfterResolutionReopens verifies that an issue resolved, then reported again, while both are pending, has
-// one pending change, a reopening, which applies the latest report as a new lifecycle.
-func TestReportAfterResolutionReopens(t *testing.T) {
+// TestReportAfterResolutionReplacesIt verifies that an issue resolved, then reported again, while both are pending,
+// has one pending change, the report, which applies the latest payload.
+func TestReportAfterResolutionReplacesIt(t *testing.T) {
 	h := newUnstartedTestStore(t)
 	require.NoError(t, h.ReportIssue(&healthplatformpayload.Issue{Id: "t:1", IssueName: "t"}))
 	require.NoError(t, h.ResolveIssue("t:1"))
 	require.NoError(t, h.ReportIssue(&healthplatformpayload.Issue{Id: "t:1", IssueName: "t", Title: "reopened"}))
-	assert.Equal(t, []pendingKind{pendingReopen}, pendingStates(h))
+	assert.Equal(t, []pendingKind{pendingReport}, pendingStates(h))
 
 	startTestStore(t, h)
 	flush(t, h)
 	assert.Equal(t, "reopened", h.GetIssue("t:1").GetTitle())
 }
 
-// TestReopeningHeldIssueResetsLifecycle verifies that a held issue resolved, then reported again, before the worker
-// applies either, starts a new lifecycle without notifying a resolution: the issue stays active.
-func TestReopeningHeldIssueResetsLifecycle(t *testing.T) {
+// TestResolveThenReportOfActiveIssueIsAnUpdate verifies that an active issue resolved, then reported again, before
+// the worker applies either, is updated: the resolution folds away, so the issue keeps its lifecycle and FirstSeen,
+// and no resolution is notified.
+func TestResolveThenReportOfActiveIssueIsAnUpdate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		gate := GateWorker(t)
 		h := newTestStore(t)
@@ -1697,8 +1698,8 @@ func TestReopeningHeldIssueResetsLifecycle(t *testing.T) {
 		flush(t, h)
 		synctest.Wait()
 
-		assert.NotEqual(t, firstSeen, h.GetIssue("t:1").GetPersistedIssue().GetFirstSeen(), "the reopening must reset the lifecycle")
-		assert.Empty(t, obs.ResolvedCh, "a reopening isn't notified as a resolution")
+		assert.Equal(t, firstSeen, h.GetIssue("t:1").GetPersistedIssue().GetFirstSeen(), "the lifecycle must be kept")
+		assert.Empty(t, obs.ResolvedCh, "the folded resolution isn't notified")
 	})
 }
 
@@ -1846,7 +1847,7 @@ func TestInvalidUTF8NamesAreRejected(t *testing.T) {
 func TestPanicWhileStoringReleasesIssuesLock(t *testing.T) {
 	h := newUnstartedTestStore(t)
 	h.apply(func() {
-		h.storeIssue("t", &healthplatformpayload.Issue{Id: "bad:1", IssueName: "t", IssueType: "\xff"}, false)
+		h.storeIssue("t", &healthplatformpayload.Issue{Id: "bad:1", IssueName: "t", IssueType: "\xff"})
 	})
 
 	read := make(chan struct{})
@@ -2024,10 +2025,10 @@ func TestEarlyReportAndResolutionSurviveResolveAll(t *testing.T) {
 	assert.Equal(t, pendingResolve, kind, "the retry stays pending")
 }
 
-// TestEarlyReopeningOfIssueResolvedByResolveAll verifies that a reopening made before restore, of an issue restored as
-// active while ResolveAllIssues is pending, becomes a report: resolving it again before it applies adds nothing, as
+// TestEarlyReportOfIssueResolvedByResolveAll verifies that a resolution then report made before restore, of an issue
+// restored as active while ResolveAllIssues is pending, leaves a report that resolving the issue again cancels, as
 // ResolveAllIssues resolves the issue.
-func TestEarlyReopeningOfIssueResolvedByResolveAll(t *testing.T) {
+func TestEarlyReportOfIssueResolvedByResolveAll(t *testing.T) {
 	h := newUnstartedTestStore(t)
 	h.ResolveAllIssues()
 	require.NoError(t, h.ResolveIssue("active:1"))
@@ -2070,7 +2071,7 @@ func TestTakeIsBatched(t *testing.T) {
 	assert.Len(t, changes, maxTakenChanges)
 	assert.Len(t, pendingStates(h), 2*maxTakenChanges)
 	for _, change := range changes {
-		h.applyReport(change.issue, false)
+		h.applyReport(change.issue)
 		h.release(change)
 	}
 
@@ -2123,10 +2124,10 @@ func TestRetryOfExpiredIssueLeavesNoEntry(t *testing.T) {
 	})
 }
 
-// TestResolvingReopenedUnknownIssueIsAdmitted verifies that, while loading, an unknown issue resolved, reported again,
+// TestResolvingReportedUnknownIssueIsAdmitted verifies that, while loading, an unknown issue resolved, reported again,
 // then resolved again has its last resolution admitted with the bound on unknown resolutions full: the issue doesn't
 // end up active.
-func TestResolvingReopenedUnknownIssueIsAdmitted(t *testing.T) {
+func TestResolvingReportedUnknownIssueIsAdmitted(t *testing.T) {
 	h := newUnstartedTestStore(t)
 	require.NoError(t, h.ResolveIssue("t:1"))
 	require.NoError(t, h.ReportIssue(&healthplatformpayload.Issue{Id: "t:1", IssueName: "t"}))
@@ -2137,6 +2138,9 @@ func TestResolvingReopenedUnknownIssueIsAdmitted(t *testing.T) {
 	startTestStore(t, h)
 	flush(t, h)
 	assert.Nil(t, h.GetIssue("t:1"))
+	h.pendingMu.Lock()
+	defer h.pendingMu.Unlock()
+	assert.Zero(t, h.pendingState.unknownResolutions, "every count is released once applied")
 }
 
 // TestResolveAllBeforeRestoreKeepsNoUnknownEntries verifies that ResolveAllIssues calls made before restore don't keep

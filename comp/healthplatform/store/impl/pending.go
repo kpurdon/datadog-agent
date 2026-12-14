@@ -52,10 +52,6 @@ const (
 	// pendingReport: a report waits. It is charged when it starts a new lifecycle, that is unless the issue is held
 	// under the same IssueName and no ResolveAllIssues is pending.
 	pendingReport
-	// pendingReopen: the issue was resolved, then reported again. The worker applies the report as a new lifecycle,
-	// without notifying a resolution. Always charged; one of an unknown issue stays counted in unknownResolutions, so
-	// that resolving it again is always admitted.
-	pendingReopen
 	// pendingResolve: a resolution waits. It is counted in unknownResolutions when the issue is unknown, unless it
 	// replaced a new issue's report, whose charge it keeps. It is a retry when the issue is resolved.
 	pendingResolve
@@ -70,7 +66,7 @@ type issueEntry struct {
 	resolvingAll bool      // held, and the pending ResolveAllIssues resolves it
 
 	pending pendingKind
-	issue   *healthplatform.Issue // pending report or reopen
+	issue   *healthplatform.Issue // pending report
 	elem    *list.Element         // in pendingState.queue, while a change is pending
 
 	charged     bool   // counted in newPerType[chargedType] and newTotal
@@ -236,45 +232,26 @@ func (h *healthPlatformImpl) admitReport(issue *healthplatform.Issue) bool {
 	if e == nil {
 		e = &issueEntry{id: issue.Id}
 	}
-	switch e.pending {
-	case pendingNone, pendingReport:
-		// A report, or a repeat that replaces the pending one. Only a new lifecycle is charged, under the IssueType
-		// the report applies under; a repeat back to the held IssueName frees its charge.
-		switch {
-		case !e.startsLifecycle(name):
-			s.uncharge(e)
-		case e.charged:
-			if !s.moveCharge(e, issueType) {
-				return false
-			}
-		case !s.hasRoom(issueType):
-			return false
-		default:
-			s.charge(e, issueType)
-		}
-		e.pending = pendingReport
-	case pendingReopen:
+	// A report replaces whatever is pending, a resolution included: folded away, the resolution never applies, so the
+	// report is judged against the base alone. Only a new lifecycle counts against its IssueType's limit, under the
+	// IssueType the report applies under; a report back to the active IssueName frees the charge.
+	switch {
+	case !e.startsLifecycle(name):
+		s.uncharge(e)
+	case e.charged:
 		if !s.moveCharge(e, issueType) {
 			return false
 		}
-	case pendingResolve:
-		// Resolved, then reported again: a new lifecycle. A retry's issue is resolved already, so the report applies
-		// as is; otherwise the worker resolves the issue first, without notifying.
-		switch {
-		case e.charged: // a resolution that replaced a new issue's report kept its charge
-			if !s.moveCharge(e, issueType) {
-				return false
-			}
-		case !s.hasRoom(issueType):
-			return false
-		default:
-			s.charge(e, issueType)
-		}
-		e.pending = pendingReopen
-		if e.retry {
-			e.pending, e.retry = pendingReport, false
-		}
+	case !s.hasRoom(issueType):
+		return false
+	default:
+		s.charge(e, issueType)
 	}
+	if e.unknown { // a replaced resolution of an unknown issue
+		s.unknownResolutions--
+		e.unknown = false
+	}
+	e.pending, e.retry = pendingReport, false
 	e.issue = issue
 	s.entries[issue.Id] = e
 	s.enqueue(e)
@@ -335,7 +312,7 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 		e.retry = e.base == baseResolved
 	}
 	// A resolution of an unknown issue may change nothing, so it is bounded. Before restore, this includes the saved
-	// issues. One replacing a new issue's report or reopening keeps its charge instead: always admitted, and still
+	// issues. One replacing a new issue's report keeps its charge instead: always admitted, and still
 	// bounded, by the bound on new issues.
 	keepCharge := e.base == baseUnknown && e.charged && !e.unknown
 	if e.base == baseUnknown && !e.unknown && !keepCharge && s.unknownResolutions >= maxPendingUnknownResolutions {
@@ -345,7 +322,7 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 		return false
 	}
 	if e.pending != pendingNone && !keepCharge {
-		s.uncharge(e) // the pending report or reopen is dropped; the resolution applies in its place
+		s.uncharge(e) // the pending report is dropped; the resolution applies in its place
 	}
 	if e.base == baseUnknown && !e.unknown && !keepCharge {
 		e.unknown = true
@@ -421,7 +398,7 @@ func (h *healthPlatformImpl) markRestored(active map[string]string, resolved map
 }
 
 // reclassify updates the pending change of an entry admitted before restore, which took the issue as unknown, now
-// that restore gave it a base: its resolution or reopening no longer counts as unknown, a resolution of a resolved
+// that restore gave it a base: its resolution no longer counts as unknown, a resolution of a resolved
 // issue is a retry, and one of an issue the pending ResolveAllIssues resolves adds nothing.
 func (s *pendingState) reclassify(e *issueEntry) {
 	if e.unknown {
@@ -437,9 +414,6 @@ func (s *pendingState) reclassify(e *issueEntry) {
 		s.uncharge(e)
 	case e.pending == pendingReport && !e.startsLifecycle(e.issue.IssueName):
 		s.uncharge(e) // an update of a held issue isn't bounded
-	case e.pending == pendingReopen && (e.base == baseResolved || e.resolvingAll):
-		// Already resolved, or resolved by the pending ResolveAllIssues first: the report starts a new lifecycle as is.
-		e.pending = pendingReport
 	}
 }
 
@@ -562,9 +536,7 @@ func (h *healthPlatformImpl) applyPending() bool {
 	for _, change := range changes {
 		switch change.kind {
 		case pendingReport:
-			h.apply(func() { h.applyReport(change.issue, false) })
-		case pendingReopen:
-			h.apply(func() { h.applyReport(change.issue, true) })
+			h.apply(func() { h.applyReport(change.issue) })
 		case pendingResolve:
 			h.apply(func() { h.resolveIssue(change.issueID) })
 		}

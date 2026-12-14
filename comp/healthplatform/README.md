@@ -59,8 +59,8 @@ path (Autodiscovery reports while holding its config lock). They validate their 
 change and return; a single worker applies the pending changes later, so a query made right after a
 call may not reflect it yet. Each issue has at most one pending change, and later calls on it fold
 into it (`store/impl/pending.go`): a report replaces a pending report, a resolution replaces a pending
-report (a new issue reported then resolved is never stored), and a report after a pending resolution
-starts a new lifecycle without notifying the resolution. A pending `ResolveAllIssues` takes in the
+report (a new issue reported then resolved is never stored), and a report replaces a pending
+resolution, which is never notified: an active issue resolved then reported again is just updated. A pending `ResolveAllIssues` takes in the
 changes made before it, and applies before the issues' pending changes, which apply in the order of
 their first one.
 

@@ -276,10 +276,10 @@ func TestReplacedReportReachesIntakeAsLatest(t *testing.T) {
 	})
 }
 
-// TestResolvedReopeningEndsHeldLifecycle checks that an active issue resolved, reported again and resolved again
-// before the worker applies any of it reaches the intake resolved once, with the FirstSeen of its held lifecycle: the
-// last resolution replaces the pending reopening.
-func TestResolvedReopeningEndsHeldLifecycle(t *testing.T) {
+// TestResolveReportResolveEndsActiveLifecycle checks that an active issue resolved, reported again and resolved again
+// before the worker applies any of it reaches the intake resolved once, with the FirstSeen of its active lifecycle:
+// each call replaces the pending one.
+func TestResolveReportResolveEndsActiveLifecycle(t *testing.T) {
 	initProcessGlobals()
 	synctest.Test(t, func(t *testing.T) {
 		gate := storeimpl.GateWorker(t)
@@ -291,7 +291,7 @@ func TestResolvedReopeningEndsHeldLifecycle(t *testing.T) {
 		versions := receivedIssues(t, fiClient, "store-test:reopened")
 		require.NotEmpty(t, versions)
 		firstSeen := versions[len(versions)-1].GetPersistedIssue().GetFirstSeen()
-		time.Sleep(2 * time.Second) // a reopened lifecycle would start later; FirstSeen has a one-second resolution
+		time.Sleep(2 * time.Second) // a new lifecycle would start later; FirstSeen has a one-second resolution
 
 		gate.Hold()
 		require.NoError(t, store.ReportIssue(storeTestIssue("store-test:parked")))
