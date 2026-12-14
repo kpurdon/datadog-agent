@@ -271,9 +271,8 @@ func profileToSecDumpProto(p *Profile) *adprotov1.SecDump {
 }
 
 // profileToSecDumpProtoForImageTag converts the profile of one image tag of a Profile to a SecDump protobuf object.
-// The dump carries the header of the image tag in the fields of the activity dump: the service of its workloads,
-// its tags, and its first and last seen as the start and end of the dump. The header syscalls have no field in the
-// SecDump: they are only carried by the syscall nodes of the tree.
+// The dump carries the header of the image tag: the service of its workloads, its tags, its first and last seen as
+// the start and end of the dump, and its syscalls.
 func profileToSecDumpProtoForImageTag(p *Profile, imageTag string) *adprotov1.SecDump {
 	if p == nil {
 		return nil
@@ -286,7 +285,7 @@ func profileToSecDumpProtoForImageTag(p *Profile, imageTag string) *adprotov1.Se
 		metadata.Start = time.Unix(0, int64(ctx.FirstSeenNano))
 		metadata.End = time.Unix(0, int64(ctx.LastSeenNano))
 		tags = slices.Clone(ctx.Tags)
-		syscalls = slices.Clone(ctx.Syscalls)
+		syscalls = slices.Clone(p.versionSyscallsLocked(imageTag, ctx, p.syscallsByImageTagIDLocked()))
 	}
 
 	pad := adprotov1.SecDumpFromVTPool()
@@ -304,6 +303,26 @@ func profileToSecDumpProtoForImageTag(p *Profile, imageTag string) *adprotov1.Se
 	}
 
 	return pad
+}
+
+// versionSyscallsLocked returns the syscalls of a version. They only grow: the ones of its syscall nodes are
+// recorded on insertion, and the union with the syscall nodes of the tree also covers the profiles persisted before
+// the recording.
+// syscallsByImageTagID is the result of ActivityTree.SyscallsByImageTagID, computed once for all the versions.
+func (p *Profile) versionSyscallsLocked(imageTag string, ctx *VersionContext, syscallsByImageTagID map[uint64][]uint32) []uint32 {
+	if !p.observedRollups {
+		return ctx.Syscalls
+	}
+	return sortedUnion(ctx.Syscalls, syscallsByImageTagID[p.ActivityTree.GetImageTagID(imageTag)])
+}
+
+// syscallsByImageTagIDLocked returns the syscalls of the syscall nodes of the tree per image tag, for the profiles
+// whose versions follow their nodes.
+func (p *Profile) syscallsByImageTagIDLocked() map[uint64][]uint32 {
+	if !p.observedRollups {
+		return nil
+	}
+	return p.ActivityTree.SyscallsByImageTagID()
 }
 
 // secDumpProtoToProfile converts a SecDump protobuf object to a Profile
@@ -419,6 +438,12 @@ func protoToState(eps adprotov1.EventProfileState) model.EventFilteringProfileSt
 
 // profileToSecurityProfileProto creates a protobuf SecurityProfile object from the given Profile
 func profileToSecurityProfileProto(p *Profile) (*adprotov1.SecurityProfile, error) {
+	return profileToSecurityProfileProtoForImageTag(p, "")
+}
+
+// profileToSecurityProfileProtoForImageTag creates a protobuf SecurityProfile object holding the nodes and the
+// profile context of one image tag of the given Profile, or of all of them when imageTag is empty.
+func profileToSecurityProfileProtoForImageTag(p *Profile, imageTag string) (*adprotov1.SecurityProfile, error) {
 	if p == nil {
 		return nil, errors.New("imput == nil")
 	}
@@ -433,29 +458,28 @@ func profileToSecurityProfileProto(p *Profile) (*adprotov1.SecurityProfile, erro
 	}
 
 	output := adprotov1.SecurityProfile{
-		Metadata:             mtdt.ToProto(&p.Metadata),
-		ProfileContexts:      make(map[string]*adprotov1.ProfileContext),
-		Tree:                 activity_tree.ToProto(p.ActivityTree),
-		Mounts:               activity_tree.MountsToProto(p.ActivityTree),
-		Selector:             cgroupModel.WorkloadSelectorToProto(&p.selector),
-		Disabled:             !p.isEnabled,
-		SecurityContexts:     securityContextsToProto(p.SecurityContexts),
-		UnattributedActivity: activity_tree.UnattributedActivityToProto(p.ActivityTree),
+		Metadata:         mtdt.ToProto(&p.Metadata),
+		ProfileContexts:  make(map[string]*adprotov1.ProfileContext),
+		Selector:         cgroupModel.WorkloadSelectorToProto(&p.selector),
+		Disabled:         !p.isEnabled,
+		SecurityContexts: securityContextsToProto(p.SecurityContexts),
+	}
+	if imageTag == "" {
+		output.Tree = activity_tree.ToProto(p.ActivityTree)
+		output.Mounts = activity_tree.MountsToProto(p.ActivityTree)
+		output.UnattributedActivity = activity_tree.UnattributedActivityToProto(p.ActivityTree)
+	} else {
+		output.Tree = activity_tree.ToProtoForImageTag(p.ActivityTree, imageTag)
+		output.Mounts = activity_tree.MountsToProtoForImageTag(p.ActivityTree, imageTag)
+		output.UnattributedActivity = activity_tree.UnattributedActivityToProtoForImageTag(p.ActivityTree, imageTag)
 	}
 
-	var syscallsByImageTagID map[uint64][]uint32
-	if p.observedRollups {
-		syscallsByImageTagID = p.ActivityTree.SyscallsByImageTagID()
-	}
-
+	syscallsByImageTagID := p.syscallsByImageTagIDLocked()
 	for key, ctx := range p.versionContexts {
-		syscalls := ctx.Syscalls
-		if p.observedRollups {
-			// the syscalls of a version only grow: the ones of its syscall nodes are recorded on insertion, the
-			// union also covers the trees of profiles persisted before the recording
-			imageTagID := p.ActivityTree.GetImageTagID(key)
-			syscalls = sortedUnion(ctx.Syscalls, syscallsByImageTagID[imageTagID])
+		if imageTag != "" && key != imageTag {
+			continue
 		}
+		syscalls := p.versionSyscallsLocked(key, ctx, syscallsByImageTagID)
 
 		outCtx := &adprotov1.ProfileContext{
 			FirstSeen:      ctx.FirstSeenNano,
@@ -493,17 +517,7 @@ func (p *Profile) EncodeSecurityProfileProtobufForImageTag(imageTag string) (*by
 	p.Lock()
 	defer p.Unlock()
 
-	profileProto, err := profileToSecurityProfileProto(p)
-	if err == nil {
-		profileProto.Tree = activity_tree.ToProtoForImageTag(p.ActivityTree, imageTag)
-		profileProto.Mounts = activity_tree.MountsToProtoForImageTag(p.ActivityTree, imageTag)
-		profileProto.UnattributedActivity = activity_tree.UnattributedActivityToProtoForImageTag(p.ActivityTree, imageTag)
-		for key := range profileProto.ProfileContexts {
-			if key != imageTag {
-				delete(profileProto.ProfileContexts, key)
-			}
-		}
-	}
+	profileProto, err := profileToSecurityProfileProtoForImageTag(p, imageTag)
 	return encodeSecurityProfileProto(profileProto, err)
 }
 
