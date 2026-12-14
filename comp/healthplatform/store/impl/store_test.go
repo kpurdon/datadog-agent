@@ -1703,6 +1703,35 @@ func TestResolveThenReportOfActiveIssueIsAnUpdate(t *testing.T) {
 	})
 }
 
+// TestRenamedActiveIssueLeavesItsOldName verifies that an active issue reported under another IssueName, directly or
+// after a resolution folded into the report, is only listed under its new name.
+func TestRenamedActiveIssueLeavesItsOldName(t *testing.T) {
+	for name, resolveFirst := range map[string]bool{"direct": false, "after a folded resolution": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				gate := GateWorker(t)
+				h := newTestStore(t)
+				require.NoError(t, h.ReportIssue(&healthplatformpayload.Issue{Id: "t:1", IssueName: "a"}))
+				flush(t, h)
+
+				gate.Hold()
+				require.NoError(t, h.ReportIssue(&healthplatformpayload.Issue{Id: "parked", IssueName: "p"}))
+				gate.WaitParked(t)
+				if resolveFirst {
+					require.NoError(t, h.ResolveIssue("t:1"))
+				}
+				require.NoError(t, h.ReportIssue(&healthplatformpayload.Issue{Id: "t:1", IssueName: "b"}))
+				gate.Release()
+				flush(t, h)
+				synctest.Wait()
+
+				assert.Empty(t, h.GetActiveIssueIDsByIssueName("a"))
+				assert.Equal(t, []string{"t:1"}, h.GetActiveIssueIDsByIssueName("b"))
+			})
+		})
+	}
+}
+
 // TestReportsCountUnderTheirOwnType verifies that a pending report counts under the IssueType of its latest report,
 // including when it reopens an issue resolved under another type.
 func TestReportsCountUnderTheirOwnType(t *testing.T) {
