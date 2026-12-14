@@ -100,7 +100,7 @@ type healthPlatformImpl struct {
 	// here and return; the worker applies them. See pendingState.
 	pendingMu    sync.Mutex
 	pendingState pendingState
-	closing      bool          // stop began: no change is admitted any more
+	phase        storePhase    // guarded by pendingMu
 	wake         chan struct{} // capacity 1: changes are pending
 	workerStop   chan struct{}
 	workerDone   chan struct{}
@@ -134,6 +134,19 @@ type telemetryMetrics struct {
 
 // IssueState is a type alias for the proto enum healthplatform.IssueState.
 type IssueState = healthplatform.IssueState
+
+// storePhase is the store-wide phase that admission and the worker depend on. It only moves forward.
+type storePhase int
+
+const (
+	// phaseLoading: the saved state isn't restored yet. Admission can't tell a saved issue from an unknown one, and
+	// the worker applies nothing, so changes wait for restore.
+	phaseLoading storePhase = iota
+	// phaseLoaded: restore ran, or failed. Admission knows every issue the store holds, and the worker applies changes.
+	phaseLoaded
+	// phaseStopping: stop began. Admission refuses every change, and the worker applies what is still pending.
+	phaseStopping
+)
 
 const (
 	IssueStateActive   = healthplatform.IssueState_ISSUE_STATE_ACTIVE
@@ -425,10 +438,10 @@ func (h *healthPlatformImpl) start(ctx context.Context) error {
 func (h *healthPlatformImpl) stop(ctx context.Context) error {
 	h.log.Info("Stopping health platform component")
 	// Close admission before signalling the worker: a change is admitted under
-	// pendingMu, so once closing is set every admitted change is pending, and
+	// pendingMu, so once stopping every admitted change is pending, and
 	// the worker's drain applies it. Later changes are refused.
 	h.pendingMu.Lock()
-	h.closing = true
+	h.phase = phaseStopping
 	h.pendingMu.Unlock()
 	close(h.workerStop)
 	select {

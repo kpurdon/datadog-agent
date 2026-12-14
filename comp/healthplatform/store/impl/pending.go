@@ -90,9 +90,6 @@ type pendingState struct {
 	// resolveAllPending tells that a ResolveAllIssues waits. The worker applies it before the queue: changes made
 	// before it folded into it.
 	resolveAllPending bool
-	// restored tells that the saved state was restored, or failed to: from then on, an unknown issue isn't in the
-	// store.
-	restored bool
 	// barriers run once the worker applied what is pending. Only tests add them, through afterPendingApplied.
 	barriers []func()
 	// newPerType and newTotal count the pending charged reports; issues without an IssueType share "".
@@ -223,7 +220,7 @@ func (e *issueEntry) startsLifecycle(name string) bool {
 func (h *healthPlatformImpl) admitReport(issue *healthplatform.Issue) bool {
 	h.pendingMu.Lock()
 	defer h.pendingMu.Unlock()
-	if h.closing {
+	if h.phase == phaseStopping {
 		return false
 	}
 	s := &h.pendingState
@@ -266,7 +263,7 @@ func (h *healthPlatformImpl) admitReport(issue *healthplatform.Issue) bool {
 func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 	h.pendingMu.Lock()
 	defer h.pendingMu.Unlock()
-	if h.closing {
+	if h.phase == phaseStopping {
 		return false
 	}
 	s := &h.pendingState
@@ -279,7 +276,7 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 	if e.base == baseResolved && (e.pending == pendingNone || e.pending == pendingReport) && time.Since(e.resolvedAt) > resolvedIssueTTL {
 		e.base, e.resolvedAt = baseUnknown, time.Time{}
 	}
-	if e.base == baseUnknown && e.pending == pendingNone && s.restored {
+	if e.base == baseUnknown && e.pending == pendingNone && h.phase == phaseLoaded {
 		// Once restored, admission knows every issue the store holds: this one isn't, so there is nothing to resolve.
 		delete(s.entries, issueID)
 		return true
@@ -299,7 +296,7 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 			e.pending, e.issue, e.retry = pendingResolve, nil, true
 			return true
 		}
-		if e.base == baseUnknown && s.restored {
+		if e.base == baseUnknown && h.phase == phaseLoaded {
 			// A new issue, resolved before it was stored: it never reaches the store.
 			s.cancel(e)
 			delete(s.entries, issueID)
@@ -341,14 +338,14 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 func (h *healthPlatformImpl) admitResolveAll() bool {
 	h.pendingMu.Lock()
 	defer h.pendingMu.Unlock()
-	if h.closing {
+	if h.phase == phaseStopping {
 		return false
 	}
 	s := &h.pendingState
 	for id, e := range s.entries {
 		// A retry, or before restore a resolution that may be the retry of a saved resolved issue, resends a
 		// resolution ResolveAllIssues doesn't: it stays pending, and applies after it.
-		if e.pending == pendingResolve && (e.retry || (e.base == baseUnknown && !s.restored)) {
+		if e.pending == pendingResolve && (e.retry || (e.base == baseUnknown && h.phase == phaseLoading)) {
 			continue
 		}
 		s.cancel(e)
@@ -372,7 +369,9 @@ func (h *healthPlatformImpl) markRestored(active map[string]string, resolved map
 	h.pendingMu.Lock()
 	defer h.pendingMu.Unlock()
 	s := &h.pendingState
-	s.restored = true
+	if h.phase == phaseLoading {
+		h.phase = phaseLoaded
+	}
 	for id, name := range active {
 		e := s.entries[id]
 		if e == nil {
@@ -517,8 +516,8 @@ func (s *pendingState) take() (resolveAll bool, changes []takenChange, barriers 
 		case e.base == baseHeld:
 			e.base, e.heldName, e.resolvedAt = baseResolved, "", now // noteResolved records its ResolvedAt
 		default:
-			// An unknown issue: only before restore, as markRestored drops these resolutions and the store starts
-			// the worker after it.
+			// An unknown issue: markRestored drops these resolutions, and the worker only takes changes once
+			// loaded, so only a test taking changes directly gets here.
 			delete(s.entries, e.id)
 		}
 		e.pending, e.issue, e.elem = pendingNone, nil, nil
@@ -532,9 +531,16 @@ func (s *pendingState) take() (resolveAll bool, changes []takenChange, barriers 
 }
 
 // applyPending applies what is pending: a pending ResolveAllIssues first, then each issue's change, in the order of
-// its first pending change. It returns false when nothing was pending. Runs on the worker.
+// its first pending change. It returns false when it applied nothing: nothing was pending, or the store is still
+// loading, so changes wait for restore. Runs on the worker.
 func (h *healthPlatformImpl) applyPending() bool {
 	h.pendingMu.Lock()
+	if h.phase == phaseLoading {
+		// Changes wait for restore, which may give their issues a base: applied now, a resolution of a saved issue
+		// would change nothing, and restore would then hold the issue as active.
+		h.pendingMu.Unlock()
+		return false
+	}
 	resolveAll, changes, barriers, ok := h.pendingState.take()
 	h.pendingState.pruneResolved(time.Now())
 	h.pendingMu.Unlock()

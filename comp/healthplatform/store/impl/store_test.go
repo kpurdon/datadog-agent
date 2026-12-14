@@ -2114,6 +2114,24 @@ func TestRestoreReleasesChargesOfUpdates(t *testing.T) {
 	assert.Empty(t, h.pendingState.newPerType)
 }
 
+// TestWorkerWaitsForRestore verifies that the worker applies nothing while the store is loading, so that a
+// resolution of a saved issue isn't applied before restore, where it would change nothing and leave the issue active.
+func TestWorkerWaitsForRestore(t *testing.T) {
+	h := newUnstartedTestStore(t)
+	require.NoError(t, h.ResolveIssue("saved:1"))
+	assert.False(t, h.applyPending(), "nothing is applied while loading")
+	assert.Equal(t, []pendingKind{pendingResolve}, pendingStates(h), "the resolution waits for restore")
+
+	require.NoError(t, h.restorePersistedState(&PersistedState{
+		Version: persistedStateVersion,
+		Issues:  map[string]*PersistedIssue{"saved:1": {IssueType: "t", State: IssueStateActive}},
+	}))
+	assert.True(t, h.applyPending())
+	h.issuesMux.RLock()
+	defer h.issuesMux.RUnlock()
+	assert.Equal(t, IssueStateResolved, h.persistedIssues["saved:1"].State, "the saved issue is resolved")
+}
+
 // TestTakeIsBatched verifies that the worker takes at most maxTakenChanges at once, and still applies every change.
 func TestTakeIsBatched(t *testing.T) {
 	h := newUnstartedTestStore(t)
