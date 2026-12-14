@@ -11,11 +11,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/DataDog/datadog-agent/pkg/util/defaultpaths"
 )
 
 const datadogAgentCacheDirectory = "datadog-agent"
 
 func defaultArtifactStoreRoot() (string, error) {
+	// With DD_COMMON_ROOT the filesystem outside the root may be read-only, so
+	// keep the cache in the run directory, as on Windows.
+	if defaultpaths.CommonRootEnabled() {
+		return filepath.Join(defaultpaths.GetDefaultRunPath(), authoredScriptCacheDirectory), nil
+	}
 	userCacheDirectory, err := os.UserCacheDir()
 	if err != nil {
 		return "", fmt.Errorf("could not locate the OS user cache: %w", err)
