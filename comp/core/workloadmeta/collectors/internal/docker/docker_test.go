@@ -8,14 +8,28 @@
 package docker
 
 import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/api/types/image"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/fx"
 
+	"github.com/DataDog/datadog-agent/comp/core/config"
+	log "github.com/DataDog/datadog-agent/comp/core/log/def"
+	logmock "github.com/DataDog/datadog-agent/comp/core/log/mock"
 	workloadmeta "github.com/DataDog/datadog-agent/comp/core/workloadmeta/def"
+	workloadmetafxmock "github.com/DataDog/datadog-agent/comp/core/workloadmeta/fx-mock"
+	workloadmetamock "github.com/DataDog/datadog-agent/comp/core/workloadmeta/mock"
+	"github.com/DataDog/datadog-agent/pkg/util/docker"
+	"github.com/DataDog/datadog-agent/pkg/util/fxutil"
 )
 
 func Test_extractGPUDeviceIDs(t *testing.T) {
@@ -266,4 +280,216 @@ func Test_LayersFromDockerHistoryAndInspect(t *testing.T) {
 			assert.ElementsMatchf(t, tt.expected, layers, "Expected layers and actual layers returned do not match")
 		})
 	}
+}
+
+func TestTakeTags(t *testing.T) {
+	c := &collector{}
+	assert.Empty(t, c.takeTags("old", []string{"alpine:latest", "alpine:3"}))
+	assert.Equal(t, []string{"old"}, c.takeTags("new", []string{"alpine:latest"}))
+	assert.Empty(t, c.takeTags("new", []string{"alpine:latest"}))
+	assert.Equal(t, []string{"old", "new"}, c.takeTags("newer", []string{"alpine:3", "alpine:latest"}))
+	// An image that lost its tags, as on an untag or a delete, holds none of
+	// them.
+	assert.Empty(t, c.takeTags("newer", nil))
+	assert.Empty(t, c.imagesByTag)
+	// The images that held them, read again, hold none either.
+	assert.Empty(t, c.takeTags("old", nil))
+	assert.Empty(t, c.takeTags("new", nil))
+	assert.Empty(t, c.tagsByImage)
+}
+
+const (
+	oldImageID = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	newImageID = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+)
+
+// fakeImages answers for each image ID with the inspects queued for it. A
+// read takes the next inspect, the last one stays, and nil is a missing
+// image. A repo tag reads the image whose next inspect holds it. Like
+// DockerUtil, GetPreferredImageName keeps the first name of each image.
+type fakeImages struct {
+	mu        sync.Mutex
+	summaries []image.Summary
+	inspects  map[string][]*image.InspectResponse
+	names     map[string]string
+}
+
+func (f *fakeImages) set(id string, inspects ...*image.InspectResponse) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.inspects == nil {
+		f.inspects = make(map[string][]*image.InspectResponse)
+	}
+	f.inspects[id] = inspects
+}
+
+func (f *fakeImages) Images(context.Context, bool) ([]image.Summary, error) {
+	return f.summaries, nil
+}
+
+func (f *fakeImages) ImageInspect(_ context.Context, ref string) (image.InspectResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := ref
+	for imgID, queue := range f.inspects {
+		if len(queue) > 0 && queue[0] != nil && slices.Contains(queue[0].RepoTags, ref) {
+			id = imgID
+		}
+	}
+	queue := f.inspects[id]
+	if len(queue) == 0 {
+		return image.InspectResponse{}, errors.New("no such image: " + ref)
+	}
+	if len(queue) > 1 {
+		f.inspects[id] = queue[1:]
+	}
+	if queue[0] == nil {
+		return image.InspectResponse{}, errors.New("no such image: " + ref)
+	}
+	return *queue[0], nil
+}
+
+func (f *fakeImages) ImageHistory(context.Context, string) ([]image.HistoryResponseItem, error) {
+	return nil, nil
+}
+
+func (f *fakeImages) GetPreferredImageName(imageID string, repoTags []string, repoDigests []string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if name, ok := f.names[imageID]; ok {
+		return name
+	}
+	if f.names == nil {
+		f.names = make(map[string]string)
+	}
+	f.names[imageID] = docker.PreferredImageName(imageID, repoTags, repoDigests)
+	return f.names[imageID]
+}
+
+// alpineImage returns the inspect of an alpine image with tags.
+func alpineImage(id string, tags ...string) *image.InspectResponse {
+	return &image.InspectResponse{ID: id, RepoTags: tags, RepoDigests: []string{"alpine@" + id}}
+}
+
+// queueRefreshes makes the collector queue the reads it would run later, and
+// returns a function that runs them until none is left, failing after max.
+func queueRefreshes(t *testing.T) func(max int) {
+	var queue []func()
+	old := afterFunc
+	t.Cleanup(func() { afterFunc = old })
+	afterFunc = func(_ time.Duration, f func()) { queue = append(queue, f) }
+	return func(max int) {
+		for n := 0; len(queue) > 0; n++ {
+			require.Less(t, n, max, "the collector keeps reading images again")
+			f := queue[0]
+			queue = queue[1:]
+			f()
+		}
+	}
+}
+
+func newImageCollector(t *testing.T, images *fakeImages) *collector {
+	store := fxutil.Test[workloadmetamock.Mock](t, fx.Options(
+		fx.Provide(func() log.Component { return logmock.New(t) }),
+		fx.Provide(func() config.Component { return config.NewMock(t) }),
+		fx.Supply(context.Background()),
+		workloadmetafxmock.MockModule(workloadmeta.NewParams()),
+	))
+	return &collector{store: store, images: images}
+}
+
+// assertImage checks the name and the repo tags of the image of id in the
+// store.
+func assertImage(t assert.TestingT, store workloadmeta.Component, id, name string, tags ...string) {
+	img, err := store.GetImage(id)
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.Equal(t, name, img.Name)
+	assert.Equal(t, tags, img.RepoTags)
+}
+
+func TestHandleImageEventTagMove(t *testing.T) {
+	images := &fakeImages{}
+	c := newImageCollector(t, images)
+	images.set(oldImageID, alpineImage(oldImageID, "alpine:3"))
+	images.set(newImageID, alpineImage(newImageID))
+	require.NoError(t, c.handleImageEvent(t.Context(), &docker.ImageEvent{ImageID: oldImageID, Action: events.ActionTag}, nil))
+	assertImage(t, c.store, oldImageID, "alpine:3", "alpine:3")
+
+	images.set(oldImageID, alpineImage(oldImageID))
+	images.set(newImageID, alpineImage(newImageID, "alpine:3"))
+	require.NoError(t, c.handleImageEvent(t.Context(), &docker.ImageEvent{ImageID: newImageID, Action: events.ActionTag}, nil))
+	assertImage(t, c.store, newImageID, "alpine:3", "alpine:3")
+	assertImage(t, c.store, oldImageID, "alpine")
+}
+
+// TestHandleImageEventPullMissingHolder checks that an image that lost its tag
+// to a pull is read again until Docker finds it. The containerd image store
+// finds it only after the event, as a dangling image, with no tags and no
+// digests.
+func TestHandleImageEventPullMissingHolder(t *testing.T) {
+	refresh := queueRefreshes(t)
+	images := &fakeImages{}
+	c := newImageCollector(t, images)
+	images.set(oldImageID, alpineImage(oldImageID, "alpine:3"))
+	require.NoError(t, c.handleImageEvent(t.Context(), &docker.ImageEvent{ImageID: "alpine:3", Action: events.ActionPull}, nil))
+	assertImage(t, c.store, oldImageID, "alpine:3", "alpine:3")
+
+	images.set(oldImageID, nil, nil, &image.InspectResponse{ID: oldImageID})
+	images.set(newImageID, alpineImage(newImageID, "alpine:3"))
+	require.NoError(t, c.handleImageEvent(t.Context(), &docker.ImageEvent{ImageID: "alpine:3", Action: events.ActionPull}, nil))
+	assertImage(t, c.store, newImageID, "alpine:3", "alpine:3")
+	refresh(len(imageRefreshDelays))
+	assertImage(t, c.store, oldImageID, oldImageID)
+}
+
+// TestHandleImageEventTagMovesBetweenReads checks that an image read again
+// before one of its tags moved to an image read after it is read once more.
+func TestHandleImageEventTagMovesBetweenReads(t *testing.T) {
+	const thirdImageID = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	refresh := queueRefreshes(t)
+	images := &fakeImages{}
+	c := newImageCollector(t, images)
+	images.set(oldImageID, alpineImage(oldImageID, "alpine:3"))
+	images.set(thirdImageID, alpineImage(thirdImageID, "alpine:edge"))
+	require.NoError(t, c.handleImageEvent(t.Context(), &docker.ImageEvent{ImageID: oldImageID, Action: events.ActionTag}, nil))
+	require.NoError(t, c.handleImageEvent(t.Context(), &docker.ImageEvent{ImageID: thirdImageID, Action: events.ActionTag}, nil))
+
+	// alpine:3 moves to new, and alpine:edge moves to old and back while the
+	// collector reads old, then third.
+	images.set(newImageID, alpineImage(newImageID, "alpine:3"))
+	images.set(oldImageID, alpineImage(oldImageID, "alpine:edge"), alpineImage(oldImageID))
+	require.NoError(t, c.handleImageEvent(t.Context(), &docker.ImageEvent{ImageID: newImageID, Action: events.ActionTag}, nil))
+	assertImage(t, c.store, newImageID, "alpine:3", "alpine:3")
+	assertImage(t, c.store, thirdImageID, "alpine:edge", "alpine:edge")
+	refresh(1)
+	assertImage(t, c.store, oldImageID, "alpine")
+}
+
+// TestHandleImageEventSameTagTwice checks that the collector stops reading
+// images again when Docker reports one tag on two images.
+func TestHandleImageEventSameTagTwice(t *testing.T) {
+	refresh := queueRefreshes(t)
+	images := &fakeImages{}
+	c := newImageCollector(t, images)
+	images.set(oldImageID, alpineImage(oldImageID, "alpine:3"))
+	images.set(newImageID, alpineImage(newImageID, "alpine:3"))
+	require.NoError(t, c.handleImageEvent(t.Context(), &docker.ImageEvent{ImageID: oldImageID, Action: events.ActionTag}, nil))
+	require.NoError(t, c.handleImageEvent(t.Context(), &docker.ImageEvent{ImageID: newImageID, Action: events.ActionTag}, nil))
+	refresh(1)
+	assertImage(t, c.store, oldImageID, "alpine:3", "alpine:3")
+	assertImage(t, c.store, newImageID, "alpine:3", "alpine:3")
+}
+
+// TestGenerateEventsFromImageListTagMove checks the initial listing of an
+// image read before its tag moved to an image read after.
+func TestGenerateEventsFromImageListTagMove(t *testing.T) {
+	images := &fakeImages{summaries: []image.Summary{{ID: newImageID}, {ID: oldImageID}}}
+	c := newImageCollector(t, images)
+	images.set(oldImageID, alpineImage(oldImageID, "alpine:3"), alpineImage(oldImageID))
+	images.set(newImageID, alpineImage(newImageID, "alpine:3"))
+	require.NoError(t, c.generateEventsFromImageList(t.Context()))
+	assertImage(t, c.store, newImageID, "alpine:3", "alpine:3")
+	assertImage(t, c.store, oldImageID, "alpine")
 }

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/api/types/image"
@@ -58,7 +59,27 @@ const (
 // imageEventActionSbom is an event that we set to create a fake docker event.
 const imageEventActionSbom = events.Action("sbom")
 
+// imageEventActionRefresh is a fake docker event that reads an image again.
+const imageEventActionRefresh = events.Action("refresh")
+
+// imageRefreshDelays are the waits before the collector reads again an image
+// that lost a tag and that Docker failed to inspect. A pull on the containerd
+// image store logs its event before it keeps the image that held the tag as a
+// dangling image (moby daemon/containerd/image_pull.go).
+var imageRefreshDelays = []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute}
+
+// afterFunc runs f in a goroutine of its own after d. Tests replace it.
+var afterFunc = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
+
 type resolveHook func(ctx context.Context, co container.InspectResponse) (string, error)
+
+// imageClient is the part of DockerUtil that collects images.
+type imageClient interface {
+	Images(ctx context.Context, includeIntermediate bool) ([]image.Summary, error)
+	ImageInspect(ctx context.Context, imageID string) (image.InspectResponse, error)
+	ImageHistory(ctx context.Context, imageID string) ([]image.HistoryResponseItem, error)
+	GetPreferredImageName(imageID string, repoTags []string, repoDigests []string) string
+}
 
 type dependencies struct {
 	fx.In
@@ -74,15 +95,23 @@ type collector struct {
 	catalog workloadmeta.AgentType
 
 	dockerUtil        *docker.DockerUtil
+	images            imageClient // dockerUtil, or a fake in tests
 	containerEventsCh <-chan *docker.ContainerEvent
 	imageEventsCh     <-chan *docker.ImageEvent
 
-	// Images are updated from 2 goroutines: the one that handles docker
-	// events, and the one that extracts SBOMS.
+	// Images are updated from several goroutines: the one that handles
+	// docker events, the one that extracts SBOMS, and the timers that read
+	// images again.
 	// This mutex is used to handle images one at a time to avoid
 	// inconsistencies like trying to set an SBOM for an image that is being
 	// deleted.
 	handleImagesMut sync.Mutex
+	// imagesByTag maps each repo tag to the image that took it last, and
+	// tagsByImage each image to the tags it took. Docker logs an event for the
+	// image that takes a tag alone, so the image that held it is read again
+	// from here. handleImagesMut guards both.
+	imagesByTag map[string]string
+	tagsByImage map[string][]string
 
 	// SBOM Scanning
 	sbomScanner *scanner.Scanner //nolint: unused
@@ -121,6 +150,7 @@ func (c *collector) Start(ctx context.Context, store workloadmeta.Component) err
 	if err != nil {
 		return err
 	}
+	c.images = c.dockerUtil
 
 	if err = c.startSBOMCollection(ctx); err != nil {
 		return err
@@ -230,7 +260,7 @@ func (c *collector) generateEventsFromContainerList(ctx context.Context, filter 
 }
 
 func (c *collector) generateEventsFromImageList(ctx context.Context) error {
-	images, err := c.dockerUtil.Images(ctx, true)
+	images, err := c.images.Images(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -241,6 +271,17 @@ func (c *collector) generateEventsFromImageList(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	c.handleImagesMut.Lock()
+	var holders []string
+	for _, event := range events {
+		img := event.Entity.(*workloadmeta.ContainerImageMetadata)
+		holders = append(holders, c.takeTags(img.ID, img.RepoTags)...)
+	}
+	// The images are read at different times, so a tag that moved meanwhile
+	// shows on two of them.
+	events = append(events, c.readTagHolders(ctx, holders, false)...)
+	c.handleImagesMut.Unlock()
 
 	if len(events) > 0 {
 		c.store.Notify(events)
@@ -545,20 +586,21 @@ func (c *collector) handleImageEvent(ctx context.Context, event *docker.ImageEve
 	defer c.handleImagesMut.Unlock()
 
 	switch event.Action {
-	case events.ActionPull, events.ActionTag, events.ActionUnTag, imageEventActionSbom:
+	case events.ActionPull, events.ActionTag, events.ActionUnTag, imageEventActionSbom, imageEventActionRefresh:
 		imgMetadata, err := c.getImageMetadata(ctx, event.ImageID, bom)
 		if err != nil {
 			return fmt.Errorf("could not get image metadata for image %q: %w", event.ImageID, err)
 		}
 
-		workloadmetaEvent := workloadmeta.CollectorEvent{
+		collectorEvents := []workloadmeta.CollectorEvent{{
 			Source: workloadmeta.SourceRuntime,
 			Type:   workloadmeta.EventTypeSet,
 			Entity: imgMetadata,
-		}
-
-		c.store.Notify([]workloadmeta.CollectorEvent{workloadmetaEvent})
+		}}
+		collectorEvents = append(collectorEvents, c.readTagHolders(ctx, c.takeTags(imgMetadata.ID, imgMetadata.RepoTags), event.Action == imageEventActionRefresh)...)
+		c.store.Notify(collectorEvents)
 	case events.ActionDelete:
+		c.takeTags(event.ImageID, nil)
 		workloadmetaEvent := workloadmeta.CollectorEvent{
 			Source: workloadmeta.SourceRuntime,
 			Type:   workloadmeta.EventTypeUnset,
@@ -576,13 +618,99 @@ func (c *collector) handleImageEvent(ctx context.Context, event *docker.ImageEve
 	return nil
 }
 
+// takeTags records tags as the repo tags of the image of id, and returns the
+// other images that took one of them before.
+func (c *collector) takeTags(id string, tags []string) []string {
+	if c.imagesByTag == nil {
+		c.imagesByTag = make(map[string]string)
+		c.tagsByImage = make(map[string][]string)
+	}
+	for _, tag := range c.tagsByImage[id] {
+		if c.imagesByTag[tag] == id && !slices.Contains(tags, tag) {
+			delete(c.imagesByTag, tag)
+		}
+	}
+	var previous []string
+	for _, tag := range tags {
+		if old, ok := c.imagesByTag[tag]; ok && old != id && !slices.Contains(previous, old) {
+			previous = append(previous, old)
+		}
+		c.imagesByTag[tag] = id
+	}
+	if len(tags) == 0 {
+		delete(c.tagsByImage, id)
+	} else {
+		c.tagsByImage[id] = slices.Clone(tags)
+	}
+	return previous
+}
+
+// readTagHolders reads again the images of ids, which held a tag another
+// image took, and in turn the images that held one of theirs. It returns
+// their events, and reads again later an image Docker fails to inspect. Unless
+// refreshing, it also reads again later an image whose tag moved after its
+// read: a refresh that finds the tag on both images again leaves it there, as
+// Docker reports it.
+func (c *collector) readTagHolders(ctx context.Context, ids []string, refreshing bool) []workloadmeta.CollectorEvent {
+	var events []workloadmeta.CollectorEvent
+	read := make(map[string]bool)
+	for len(ids) > 0 {
+		id := ids[0]
+		ids = ids[1:]
+		if read[id] {
+			continue
+		}
+		read[id] = true
+		img, err := c.getImageMetadata(ctx, id, nil)
+		if err != nil {
+			log.Debugf("could not get image metadata for image %q, reading it again in %s: %v", id, imageRefreshDelays[0], err)
+			c.refreshImageLater(ctx, id, 0)
+			continue
+		}
+		for _, holder := range c.takeTags(img.ID, img.RepoTags) {
+			if !read[holder] {
+				ids = append(ids, holder)
+			} else if !refreshing {
+				c.refreshImageLater(ctx, holder, 0)
+			}
+		}
+		events = append(events, workloadmeta.CollectorEvent{
+			Source: workloadmeta.SourceRuntime,
+			Type:   workloadmeta.EventTypeSet,
+			Entity: img,
+		})
+	}
+	return events
+}
+
+// refreshImageLater reads the image of id again after the delay of attempt in
+// imageRefreshDelays, and tries the next delay when Docker fails to inspect
+// it.
+func (c *collector) refreshImageLater(ctx context.Context, id string, attempt int) {
+	afterFunc(imageRefreshDelays[attempt], func() {
+		if ctx.Err() != nil {
+			return
+		}
+		err := c.handleImageEvent(ctx, &docker.ImageEvent{ImageID: id, Action: imageEventActionRefresh}, nil)
+		switch {
+		case err == nil:
+		case attempt+1 < len(imageRefreshDelays):
+			c.refreshImageLater(ctx, id, attempt+1)
+		case cerrdefs.IsNotFound(err):
+			log.Debugf("image %q, which lost a tag, is gone: %v", id, err)
+		default:
+			log.Warnf("could not read again image %q, which lost a tag: %v", id, err)
+		}
+	})
+}
+
 func (c *collector) getImageMetadata(ctx context.Context, imageID string, newSBOM *workloadmeta.SBOM) (*workloadmeta.ContainerImageMetadata, error) {
-	imgInspect, err := c.dockerUtil.ImageInspect(ctx, imageID)
+	imgInspect, err := c.images.ImageInspect(ctx, imageID)
 	if err != nil {
 		return nil, err
 	}
 
-	imageHistory, err := c.dockerUtil.ImageHistory(ctx, imageID)
+	imageHistory, err := c.images.ImageHistory(ctx, imageID)
 	if err != nil {
 		// Not sure if it's possible to get the image history in all the
 		// environments. If it's not, return the rest of metadata instead of an
@@ -595,31 +723,14 @@ func (c *collector) getImageMetadata(ctx context.Context, imageID string, newSBO
 		labels = imgInspect.Config.Labels
 	}
 
-	imageName := c.dockerUtil.GetPreferredImageName(
-		imgInspect.ID,
-		imgInspect.RepoTags,
-		imgInspect.RepoDigests,
-	)
+	// GetPreferredImageName fills the cache that ResolveImageName reads, and
+	// keeps the first name of an image. The entity takes the current one.
+	c.images.GetPreferredImageName(imgInspect.ID, imgInspect.RepoTags, imgInspect.RepoDigests)
+	imageName := docker.PreferredImageName(imgInspect.ID, imgInspect.RepoTags, imgInspect.RepoDigests)
 
 	sbom := newSBOM
-	// We can get "create" events for images that already exist. That happens
-	// when the same image is referenced with different names. For example,
-	// datadog/agent:latest and datadog/agent:7 might refer to the same image.
-	// Also, in some environments (at least with Kind), pulling an image like
-	// datadog/agent:latest creates several events: in one of them the image
-	// name is a digest, in other is something with the same format as
-	// datadog/agent:7, and sometimes there's a temporary name prefixed with
-	// "import-".
-	// When that happens, give precedence to the name with repo and tag instead
-	// of the name that includes a digest. This is just to show names that are
-	// more user-friendly (the digests are already present in other attributes
-	// like ID, and repo digest).
 	existingImg, err := c.store.GetImage(imageID)
 	if err == nil {
-		if strings.Contains(imageName, "sha256:") && !strings.Contains(existingImg.Name, "sha256:") {
-			imageName = existingImg.Name
-		}
-
 		if sbom == nil && existingImg.SBOM.Status != workloadmeta.Pending {
 			oldSBOM, err := sbomutil.UncompressSBOM(existingImg.SBOM)
 			if err != nil {

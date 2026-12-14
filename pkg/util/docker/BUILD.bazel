@@ -54,6 +54,7 @@ dd_agent_go_test(
         "event_pull_test.go",
         "event_stream_test.go",
         "host_tags_test.go",
+        "image_name_test.go",
         "inspect_ports_test.go",
         "rancher_test.go",
         "safe_info_test.go",

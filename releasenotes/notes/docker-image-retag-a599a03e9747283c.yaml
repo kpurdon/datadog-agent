@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    On Docker hosts, the SBOMs and container image metadata of an image
+    now drop a tag once a pull or ``docker tag`` moves the tag to another
+    image. They kept the tag until the Agent restarted. On the containerd
+    image store, an image that loses its last tag is dangling, and the
+    Agent stops sending its SBOM and metadata. The image name that the
+    ``sbom.container_image.container_include`` and
+    ``sbom.container_image.container_exclude`` settings match now follows
+    the current tags of the image too, as it does after a restart.

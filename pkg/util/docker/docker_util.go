@@ -13,7 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -239,22 +239,25 @@ func (d *DockerUtil) GetPreferredImageName(imageID string, repoTags []string, re
 		return preferredName
 	}
 
-	var preferredName string
-	// Try RepoTags first and fall back to RepoDigest otherwise.
-	if len(repoTags) > 0 {
-		sort.Strings(repoTags)
-		preferredName = repoTags[0]
-	} else if len(repoDigests) > 0 {
-		// Digests formatted like quay.io/foo/bar@sha256:hash
-		sort.Strings(repoDigests)
-		sp := strings.SplitN(repoDigests[0], "@", 2)
-		preferredName = sp[0]
-	} else {
-		preferredName = imageID
-	}
-
+	preferredName := PreferredImageName(imageID, repoTags, repoDigests)
 	d.imageNameBySha[imageID] = preferredName
 	return preferredName
+}
+
+// PreferredImageName returns the name of an image from its current tags and
+// digests: its first repo tag in sorted order, else the repository of its first
+// repo digest, else its ID.
+func PreferredImageName(imageID string, repoTags []string, repoDigests []string) string {
+	switch {
+	case len(repoTags) > 0:
+		return slices.Min(repoTags)
+	case len(repoDigests) > 0:
+		// Digests read like quay.io/foo/bar@sha256:hash.
+		name, _, _ := strings.Cut(slices.Min(repoDigests), "@")
+		return name
+	default:
+		return imageID
+	}
 }
 
 // ImageInspect returns an image inspect object for a given image ID
