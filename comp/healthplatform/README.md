@@ -51,7 +51,7 @@ The enum also retains three deprecated values for wire compatibility with older 
 
 The state machine in the store (`store/impl/store.go`):
 - Any `ReportIssue` call sets or keeps the issue `ACTIVE` and updates `LastSeen`.
-- `ResolveIssue` / `ResolveAllIssues` transitions to `RESOLVED` and sets `ResolvedAt`.
+- `ResolveIssue` transitions to `RESOLVED` and sets `ResolvedAt`.
 - A resolved issue that is reported again resets to `ACTIVE` with a fresh `FirstSeen`.
 
 These calls never block their caller, since the store cannot know which callers are on a critical
@@ -60,9 +60,8 @@ change and return; a single worker applies the pending changes later, so a query
 call may not reflect it yet. Each issue has at most one pending change, and later calls on it fold
 into it (`store/impl/pending.go`): a report replaces a pending report, a resolution replaces a pending
 report (a new issue reported then resolved is never stored), and a report replaces a pending
-resolution, which is never notified: an active issue resolved then reported again is just updated. A pending `ResolveAllIssues` takes in the
-changes made before it, and applies before the issues' pending changes, which apply in the order of
-their first one.
+resolution, which is never notified: an active issue resolved then reported again is just updated.
+Issues' pending changes apply in the order of their first one.
 
 Changes to issues the store holds or has pending, resolutions included, are never dropped while the
 store runs, so a busy reporter can't leave an issue active. Only reports of new issues add to the

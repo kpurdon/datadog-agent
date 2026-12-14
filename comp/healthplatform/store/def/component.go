@@ -96,11 +96,6 @@ type Component interface {
 	// the last day is always kept while the store runs; see ErrQueueFull.
 	ResolveIssue(issueID string) error
 
-	// ResolveAllIssues marks every active issue as resolved. Like ReportIssue,
-	// it returns without waiting for it to apply. The changes pending before it
-	// fold into it, except retried resolutions of resolved issues.
-	ResolveAllIssues()
-
 	// GetActiveIssueIDsByIssueName returns the IDs of all currently active issues
 	// with the given IssueName (e.g. "Docker Socket Permission").
 	GetActiveIssueIDsByIssueName(issueName string) []string

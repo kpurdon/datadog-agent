@@ -44,13 +44,13 @@ const (
 )
 
 // pendingKind is the change an issue has pending. Each issue has at most one: a later call folds into it, following
-// the transitions in admitReport, admitResolution and admitResolveAll.
+// the transitions in admitReport and admitResolution.
 type pendingKind int
 
 const (
 	pendingNone pendingKind = iota
 	// pendingReport: a report waits. It is charged when it starts a new lifecycle, that is unless the issue is held
-	// under the same IssueName and no ResolveAllIssues is pending.
+	// under the same IssueName.
 	pendingReport
 	// pendingResolve: a resolution waits. It is counted in unknownResolutions when the issue is unknown, unless it
 	// replaced a new issue's report, whose charge it keeps. It is a retry when the issue is resolved.
@@ -59,11 +59,10 @@ const (
 
 // issueEntry is the admission state of one issue: its base, and the change it has pending on top of it.
 type issueEntry struct {
-	id           string
-	base         entryBase
-	heldName     string    // IssueName, when held
-	resolvedAt   time.Time // when resolved
-	resolvingAll bool      // held, and the pending ResolveAllIssues resolves it
+	id         string
+	base       entryBase
+	heldName   string    // IssueName, when held
+	resolvedAt time.Time // when resolved
 
 	pending pendingKind
 	issue   *healthplatform.Issue // pending report
@@ -87,9 +86,6 @@ type pendingState struct {
 	entries map[string]*issueEntry
 	// queue lists the entries with a pending change, by first pending change.
 	queue *list.List
-	// resolveAllPending tells that a ResolveAllIssues waits. The worker applies it before the queue: changes made
-	// before it folded into it.
-	resolveAllPending bool
 	// barriers run once the worker applied what is pending. Only tests add them, through afterPendingApplied.
 	barriers []func()
 	// newPerType and newTotal count the pending charged reports; issues without an IssueType share "".
@@ -212,7 +208,7 @@ func (s *pendingState) cancel(e *issueEntry) {
 
 // startsLifecycle reports whether a report under name starts a new lifecycle on top of e's base.
 func (e *issueEntry) startsLifecycle(name string) bool {
-	return e.base != baseHeld || e.resolvingAll || e.heldName != name
+	return e.base != baseHeld || e.heldName != name
 }
 
 // admitReport records the report of issue. It returns false when the store is stopping, or the report starts a new
@@ -285,11 +281,6 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 	case pendingResolve:
 		return true // already being resolved: it applies, and notifies, once
 	case pendingReport:
-		if e.resolvingAll {
-			// The pending ResolveAllIssues resolves the issue before the report would apply: nothing is left to do.
-			s.cancel(e)
-			return true
-		}
 		if e.base == baseResolved {
 			// Resolved already: the resolution replaces the report as a retry, which resends a lost notification.
 			s.uncharge(e)
@@ -303,9 +294,6 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 			return true
 		}
 	case pendingNone:
-		if e.resolvingAll {
-			return true
-		}
 		e.retry = e.base == baseResolved
 	}
 	// A resolution of an unknown issue may change nothing, so it is bounded. Before restore, this includes the saved
@@ -332,36 +320,6 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 	return true
 }
 
-// admitResolveAll records the resolution of every active issue. It returns false only when the store is stopping.
-// The changes pending before it fold into it, except retries of resolved issues, which it doesn't notify again, and,
-// before restore, resolutions of unknown issues, which may be such retries.
-func (h *healthPlatformImpl) admitResolveAll() bool {
-	h.pendingMu.Lock()
-	defer h.pendingMu.Unlock()
-	if h.phase == phaseStopping {
-		return false
-	}
-	s := &h.pendingState
-	for id, e := range s.entries {
-		// A retry, or before restore a resolution that may be the retry of a saved resolved issue, resends a
-		// resolution ResolveAllIssues doesn't: it stays pending, and applies after it.
-		if e.pending == pendingResolve && (e.retry || (e.base == baseUnknown && h.phase == phaseLoading)) {
-			continue
-		}
-		s.cancel(e)
-		switch e.base {
-		case baseHeld:
-			e.resolvingAll = true
-		case baseUnknown:
-			// Nothing to keep: if the saved state holds it, markRestored marks it resolved by ResolveAllIssues.
-			delete(s.entries, id)
-		}
-	}
-	s.resolveAllPending = true
-	h.wakeWorker()
-	return true
-}
-
 // markRestored records the restored issues, unless a change admitted before restore already gave them a base, and
 // drops the resolutions admitted while loading of issues the store doesn't hold. From then on, admission knows every
 // issue the store holds, and the worker only gets resolutions that may change something.
@@ -379,8 +337,7 @@ func (h *healthPlatformImpl) markRestored(active map[string]string, resolved map
 			s.entries[id] = e
 		}
 		if e.base == baseUnknown {
-			// A pending ResolveAllIssues resolves it, before any change admitted after it.
-			e.base, e.heldName, e.resolvingAll = baseHeld, name, s.resolveAllPending
+			e.base, e.heldName = baseHeld, name
 			s.reclassify(e)
 		}
 	}
@@ -407,16 +364,14 @@ func (h *healthPlatformImpl) markRestored(active map[string]string, resolved map
 }
 
 // reclassify updates the pending change of an entry admitted before restore, which took the issue as unknown, now
-// that restore gave it a base: its resolution no longer counts as unknown, a resolution of a resolved
-// issue is a retry, and one of an issue the pending ResolveAllIssues resolves adds nothing.
+// that restore gave it a base: its resolution no longer counts as unknown, and a resolution of a resolved issue is a
+// retry.
 func (s *pendingState) reclassify(e *issueEntry) {
 	if e.unknown {
 		s.unknownResolutions--
 		e.unknown = false
 	}
 	switch {
-	case e.pending == pendingResolve && e.resolvingAll:
-		s.cancel(e)
 	case e.pending == pendingResolve:
 		// A retry, or the resolution of a held issue, isn't bounded: it no longer needs a replaced report's charge.
 		e.retry = e.base == baseResolved
@@ -487,21 +442,11 @@ func (h *healthPlatformImpl) wakeWorker() {
 // take moves what is pending to the worker, at most maxTakenChanges at once: each entry gets the base it has once its
 // change applied. The taken changes keep counting against their bounds until release. It returns false when nothing
 // was pending.
-func (s *pendingState) take() (resolveAll bool, changes []takenChange, barriers []func(), ok bool) {
-	if s.queue.Len() == 0 && !s.resolveAllPending && len(s.barriers) == 0 {
-		return false, nil, nil, false
+func (s *pendingState) take() (changes []takenChange, barriers []func(), ok bool) {
+	if s.queue.Len() == 0 && len(s.barriers) == 0 {
+		return nil, nil, false
 	}
 	now := time.Now()
-	resolveAll, s.resolveAllPending = s.resolveAllPending, false
-	if resolveAll {
-		for _, e := range s.entries {
-			if !e.resolvingAll {
-				continue
-			}
-			// Only held entries are resolved by ResolveAllIssues: noteResolved records their ResolvedAt.
-			e.resolvingAll, e.base, e.heldName, e.resolvedAt = false, baseResolved, "", now
-		}
-	}
 	changes = make([]takenChange, 0, min(s.queue.Len(), maxTakenChanges))
 	for len(changes) < maxTakenChanges && s.queue.Len() > 0 {
 		e := s.queue.Remove(s.queue.Front()).(*issueEntry)
@@ -527,11 +472,10 @@ func (s *pendingState) take() (resolveAll bool, changes []takenChange, barriers 
 		// Barriers wait for every change admitted before them.
 		barriers, s.barriers = s.barriers, nil
 	}
-	return resolveAll, changes, barriers, true
+	return changes, barriers, true
 }
 
-// applyPending applies what is pending: a pending ResolveAllIssues first, then each issue's change, in the order of
-// its first pending change. It returns false when it applied nothing: nothing was pending, or the store is still
+// applyPending applies what is pending: each issue's change, in the order of its first pending change. It returns false when it applied nothing: nothing was pending, or the store is still
 // loading, so changes wait for restore. Runs on the worker.
 func (h *healthPlatformImpl) applyPending() bool {
 	h.pendingMu.Lock()
@@ -541,16 +485,13 @@ func (h *healthPlatformImpl) applyPending() bool {
 		h.pendingMu.Unlock()
 		return false
 	}
-	resolveAll, changes, barriers, ok := h.pendingState.take()
+	changes, barriers, ok := h.pendingState.take()
 	h.pendingState.pruneResolved(time.Now())
 	h.pendingMu.Unlock()
 	if !ok {
 		return false
 	}
 
-	if resolveAll {
-		h.apply(h.resolveAllIssues)
-	}
 	for _, change := range changes {
 		switch change.kind {
 		case pendingReport:
