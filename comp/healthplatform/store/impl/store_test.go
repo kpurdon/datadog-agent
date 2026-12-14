@@ -1337,7 +1337,7 @@ func pendingRetry(h *healthPlatformImpl, issueID string) bool {
 	h.pendingMu.Lock()
 	defer h.pendingMu.Unlock()
 	e := h.pendingState.entries[issueID]
-	return e != nil && e.pending == pendingResolve && e.retry
+	return e != nil && e.pending == pendingResolve && e.base == baseResolved
 }
 
 // assertDropped asserts that resolving issueID is accepted and leaves nothing: once restored, the store doesn't hold

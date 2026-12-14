@@ -71,7 +71,6 @@ type issueEntry struct {
 	charged     bool   // counted in newPerType[chargedType] and newTotal
 	chargedType string // IssueType the charge is counted under
 	unknown     bool   // a pending resolution counted in unknownResolutions
-	retry       bool   // a pending resolution of a resolved issue
 }
 
 // pendingState holds what the worker has yet to apply, and what admission decides on. pendingMu guards it, so that
@@ -203,7 +202,7 @@ func (s *pendingState) cancel(e *issueEntry) {
 		s.queue.Remove(e.elem)
 		e.elem = nil
 	}
-	e.pending, e.issue, e.retry = pendingNone, nil, false
+	e.pending, e.issue = pendingNone, nil
 }
 
 // startsLifecycle reports whether a report under name starts a new lifecycle on top of e's base.
@@ -244,7 +243,7 @@ func (h *healthPlatformImpl) admitReport(issue *healthplatform.Issue) bool {
 		s.unknownResolutions--
 		e.unknown = false
 	}
-	e.pending, e.retry = pendingReport, false
+	e.pending = pendingReport
 	e.issue = issue
 	s.entries[issue.Id] = e
 	s.enqueue(e)
@@ -284,7 +283,7 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 		if e.base == baseResolved {
 			// Resolved already: the resolution replaces the report as a retry, which resends a lost notification.
 			s.uncharge(e)
-			e.pending, e.issue, e.retry = pendingResolve, nil, true
+			e.pending, e.issue = pendingResolve, nil
 			return true
 		}
 		if e.base == baseUnknown && h.phase == phaseLoaded {
@@ -293,8 +292,6 @@ func (h *healthPlatformImpl) admitResolution(issueID string) bool {
 			delete(s.entries, issueID)
 			return true
 		}
-	case pendingNone:
-		e.retry = e.base == baseResolved
 	}
 	// A resolution of an unknown issue may change nothing, so it is bounded. Before restore, this includes the saved
 	// issues. One replacing a new issue's report keeps its charge instead: always admitted, and still
@@ -374,7 +371,6 @@ func (s *pendingState) reclassify(e *issueEntry) {
 	switch {
 	case e.pending == pendingResolve:
 		// A retry, or the resolution of a held issue, isn't bounded: it no longer needs a replaced report's charge.
-		e.retry = e.base == baseResolved
 		s.uncharge(e)
 	case e.pending == pendingReport && !e.startsLifecycle(e.issue.IssueName):
 		s.uncharge(e) // an update of a held issue isn't bounded
@@ -456,8 +452,8 @@ func (s *pendingState) take() (changes []takenChange, barriers []func(), ok bool
 		switch {
 		case e.pending != pendingResolve:
 			e.base, e.heldName, e.resolvedAt = baseHeld, e.issue.IssueName, time.Time{}
-		case e.retry:
-			// Resolved already: the retry keeps ResolvedAt.
+		case e.base == baseResolved:
+			// A retry: resolved already, it keeps ResolvedAt.
 		case e.base == baseHeld:
 			e.base, e.heldName, e.resolvedAt = baseResolved, "", now // noteResolved records its ResolvedAt
 		default:
@@ -466,7 +462,7 @@ func (s *pendingState) take() (changes []takenChange, barriers []func(), ok bool
 			delete(s.entries, e.id)
 		}
 		e.pending, e.issue, e.elem = pendingNone, nil, nil
-		e.charged, e.chargedType, e.unknown, e.retry = false, "", false, false
+		e.charged, e.chargedType, e.unknown = false, "", false
 	}
 	if s.queue.Len() == 0 {
 		// Barriers wait for every change admitted before them.
