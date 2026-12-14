@@ -7,14 +7,14 @@ args:
   - --ipc-cert-file
   - ${DD_PM_IPC_CERT_FILE_PATH}
   - --cfgpath
-  - /etc/datadog-agent/datadog.yaml
+  - ${DD_CONF_DIR}/datadog.yaml
 auto_start: false
 restart: never
 stop_timeout: 70
 env:
   PATH: /opt/datadog-agent/embedded/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   HOME: -${HOME}
-  DD_FLEET_POLICIES_DIR: /etc/datadog-agent/managed/datadog-agent/stable
+  DD_FLEET_POLICIES_DIR: ${DD_CONF_DIR}/managed/datadog-agent/stable
   STATSD_URL: -${STATSD_URL}
   KUBERNETES_SERVICE_HOST: -${KUBERNETES_SERVICE_HOST}
   KUBERNETES_SERVICE_PORT: -${KUBERNETES_SERVICE_PORT}

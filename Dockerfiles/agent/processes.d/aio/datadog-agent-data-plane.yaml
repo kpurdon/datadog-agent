@@ -2,12 +2,12 @@ description: Datadog Agent Data Plane
 command: /opt/datadog-agent/embedded/bin/agent-data-plane
 args:
   - --config
-  - /etc/datadog-agent/datadog.yaml
+  - ${DD_CONF_DIR}/datadog.yaml
   - run
 auto_start: true
 condition_path_exists: /opt/datadog-agent/embedded/bin/agent-data-plane
 condition_config_any:
-  - path: /etc/datadog-agent/datadog.yaml
+  - path: ${DD_CONF_DIR}/datadog.yaml
     keys:
       - data_plane.enabled
 restart: on-failure

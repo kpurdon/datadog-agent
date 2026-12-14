@@ -3,11 +3,11 @@ description: Datadog OTel Agent
 command: /opt/datadog-agent/embedded/bin/otel-agent
 args:
   - --config
-  - /etc/datadog-agent/otel-config.yaml
+  - ${DD_CONF_DIR}/otel-config.yaml
 auto_start: true
 condition_path_exists: /opt/datadog-agent/embedded/bin/otel-agent
 condition_config_any:
-  - path: /etc/datadog-agent/datadog.yaml
+  - path: ${DD_CONF_DIR}/datadog.yaml
     keys:
       - otelcollector.enabled
 restart: on-failure

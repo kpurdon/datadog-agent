@@ -213,6 +213,10 @@ if [[ -d /etc/services.d ]]; then
 fi
 
 export DD_PM_CONFIG_DIR=/opt/datadog-agent/processes.d/aio
+# The catalog reads the Agent configuration from ${DD_CONF_DIR}, which follows DD_COMMON_ROOT.
+# shellcheck source=/dev/null # /common-root.sh, installed by the Dockerfile
+. /common-root.sh
+export DD_CONF_DIR
 if [[ ${#shipped_down[@]} -gt 0 ]]; then
     processes_dir=
     # dd-procmgrd reads this directory until it exits, since a restart or reload re-reads the

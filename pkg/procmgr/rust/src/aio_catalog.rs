@@ -270,7 +270,7 @@ fn aio_private_action_runner_monolith_is_gated_on_enabled() {
     assert_eq!(monolith.command, PRIVATE_ACTION_RUNNER);
     assert_eq!(
         monolith.args,
-        ["run", "--cfgpath=/etc/datadog-agent/datadog.yaml"]
+        ["run", "--cfgpath=${DD_CONF_DIR}/datadog.yaml"]
     );
     assert_eq!(
         monolith.condition_path_exists.as_deref(),
@@ -309,16 +309,16 @@ fn aio_commands_match_s6_run_scripts() {
     assert_eq!(
         trace.args,
         [
-            "/etc/datadog-agent/datadog.yaml",
+            "${DD_CONF_DIR}/datadog.yaml",
             TRACE_AGENT,
-            "--config=/etc/datadog-agent/datadog.yaml",
+            "--config=${DD_CONF_DIR}/datadog.yaml",
         ]
     );
     assert_eq!(trace.condition_path_exists.as_deref(), Some(TRACE_AGENT));
 
     let process = configs.get("datadog-agent-process").unwrap();
     assert_eq!(process.command, PROCESS_AGENT);
-    assert_eq!(process.args, ["--cfgpath=/etc/datadog-agent/datadog.yaml"]);
+    assert_eq!(process.args, ["--cfgpath=${DD_CONF_DIR}/datadog.yaml"]);
     assert_eq!(
         process.condition_path_exists.as_deref(),
         Some(PROCESS_AGENT)
@@ -328,7 +328,7 @@ fn aio_commands_match_s6_run_scripts() {
     assert_eq!(sysprobe.command, SYSTEM_PROBE);
     assert_eq!(
         sysprobe.args,
-        ["run", "--config=/etc/datadog-agent/system-probe.yaml"]
+        ["run", "--config=${DD_CONF_DIR}/system-probe.yaml"]
     );
     let sysprobe_keys: Vec<&str> = sysprobe
         .condition_config_any
@@ -354,8 +354,8 @@ fn aio_commands_match_s6_run_scripts() {
         security.args,
         [
             "start",
-            "-c=/etc/datadog-agent/datadog.yaml",
-            "--sysprobe-config=/etc/datadog-agent/system-probe.yaml",
+            "-c=${DD_CONF_DIR}/datadog.yaml",
+            "--sysprobe-config=${DD_CONF_DIR}/system-probe.yaml",
         ]
     );
     assert_eq!(
@@ -376,22 +376,82 @@ fn aio_commands_match_s6_run_scripts() {
 
     let otel = configs.get("datadog-agent-otel").unwrap();
     assert_eq!(otel.command, OTEL_AGENT);
-    assert_eq!(
-        otel.args,
-        ["--config", "/etc/datadog-agent/otel-config.yaml"]
-    );
+    assert_eq!(otel.args, ["--config", "${DD_CONF_DIR}/otel-config.yaml"]);
 
     let data_plane = configs.get("datadog-agent-data-plane").unwrap();
     assert_eq!(data_plane.command, DATA_PLANE);
     assert_eq!(
         data_plane.args,
-        ["--config", "/etc/datadog-agent/datadog.yaml", "run"]
+        ["--config", "${DD_CONF_DIR}/datadog.yaml", "run"]
     );
     assert!(
         !data_plane.args.iter().any(|arg| arg == "--pidfile"),
         "s6 does not pass --pidfile: {:?}",
         data_plane.args
     );
+}
+
+/// The Agent config directory follows DD_COMMON_ROOT, so the catalog names it `${DD_CONF_DIR}`.
+/// Both entrypoints that start dd-procmgrd export it from /common-root.sh, which keeps
+/// /etc/datadog-agent while DD_COMMON_ROOT is unset, so the expanded paths stay as they were.
+#[test]
+fn aio_config_paths_follow_dd_conf_dir() {
+    let (_, aio_files) = catalog_yaml_files();
+    for (name, body) in read_by_name(&aio_files) {
+        assert!(
+            !String::from_utf8_lossy(&body).contains("/etc/datadog-agent"),
+            "{name} must read the Agent config from ${{DD_CONF_DIR}}"
+        );
+    }
+
+    let unset_root = |name: &str| (name == "DD_CONF_DIR").then(|| "/etc/datadog-agent".to_string());
+    let configs = load_shipped_catalog();
+    let process = configs.get("datadog-agent-process").expect("process-agent");
+    assert_eq!(
+        crate::env::expand_vars_with(&process.args[0], unset_root),
+        "--cfgpath=/etc/datadog-agent/datadog.yaml"
+    );
+    let gate = &process.condition_config_any[0].path;
+    assert_eq!(
+        crate::env::expand_vars_with(gate, unset_root),
+        "/etc/datadog-agent/datadog.yaml"
+    );
+    let par_control = configs
+        .get("datadog-agent-par-control")
+        .expect("par-control");
+    assert_eq!(
+        par_control
+            .env
+            .get("DD_FLEET_POLICIES_DIR")
+            .map(String::as_str),
+        Some("${DD_CONF_DIR}/managed/datadog-agent/stable")
+    );
+
+    for (entrypoint, script) in [
+        ("procmgr-all-in-one", ENTRYPOINT_PROCMGR_ALL_IN_ONE),
+        ("privateactionrunner", ENTRYPOINT_PRIVATE_ACTION_RUNNER),
+    ] {
+        let code_lines: Vec<&str> = script
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        let pos = |needle: &str| {
+            code_lines
+                .iter()
+                .position(|line| *line == needle)
+                .unwrap_or_else(|| panic!("{entrypoint}: missing line: {needle}"))
+        };
+        let exec = code_lines
+            .iter()
+            .position(|line| line.starts_with("exec ") && line.contains("procmgrd"))
+            .unwrap_or_else(|| panic!("{entrypoint} does not exec dd-procmgrd"));
+        assert!(
+            pos(". /common-root.sh") < pos("export DD_CONF_DIR")
+                && pos("export DD_CONF_DIR") < exec,
+            "{entrypoint} must export DD_CONF_DIR from /common-root.sh before it starts dd-procmgrd"
+        );
+    }
 }
 
 fn catalog_yaml_files() -> (Vec<PathBuf>, Vec<PathBuf>) {

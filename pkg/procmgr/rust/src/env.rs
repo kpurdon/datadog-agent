@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use log::warn;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::agent_yaml;
@@ -37,10 +37,20 @@ fn ipc_cert_file_path() -> Result<String> {
         return Ok(value);
     }
     cached_ipc_cert_file_path(&IPC_CERT_FILE_PATH, || {
-        resolve_ipc_cert_file_path(Path::new(AGENT_CONFIG_PATH), |name| {
-            std::env::var(name).ok()
-        })
+        resolve_ipc_cert_file_path(
+            &agent_config_path_in(std::env::var("DD_CONF_DIR").ok().as_deref()),
+            |name| std::env::var(name).ok(),
+        )
     })
+}
+
+/// `datadog.yaml` in `DD_CONF_DIR` when it is set, else [`AGENT_CONFIG_PATH`]. The container
+/// entrypoints set `DD_CONF_DIR`, so the certificate follows `DD_COMMON_ROOT` like the Agent does.
+fn agent_config_path_in(conf_dir: Option<&str>) -> PathBuf {
+    match conf_dir.filter(|dir| !dir.is_empty()) {
+        Some(dir) => Path::new(dir).join("datadog.yaml"),
+        None => PathBuf::from(AGENT_CONFIG_PATH),
+    }
 }
 
 /// Only a success is cached, so a failure is retried on the next spawn.
@@ -482,5 +492,15 @@ LANG=en_US.UTF-8
         let path = "/opt/datadog-packages/datadog-agent/stable/embedded/bin/otel-agent";
         assert_eq!(expand_vars_with(path, lookup), path);
         assert_eq!(expand_vars_with("a ${ b", lookup), "a ${ b");
+    }
+
+    #[test]
+    fn test_agent_config_path_follows_dd_conf_dir() {
+        assert_eq!(
+            agent_config_path_in(Some("/opt/datadog-agent/etc")),
+            Path::new("/opt/datadog-agent/etc/datadog.yaml")
+        );
+        assert_eq!(agent_config_path_in(Some("")), Path::new(AGENT_CONFIG_PATH));
+        assert_eq!(agent_config_path_in(None), Path::new(AGENT_CONFIG_PATH));
     }
 }

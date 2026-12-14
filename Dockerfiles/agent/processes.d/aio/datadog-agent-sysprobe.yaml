@@ -4,20 +4,20 @@ description: Datadog System Probe
 command: /opt/datadog-agent/embedded/bin/system-probe
 args:
   - run
-  - --config=/etc/datadog-agent/system-probe.yaml
+  - --config=${DD_CONF_DIR}/system-probe.yaml
 auto_start: true
 condition_path_exists: /opt/datadog-agent/embedded/bin/system-probe
 condition_config_any:
-  - path: /etc/datadog-agent/system-probe.yaml
+  - path: ${DD_CONF_DIR}/system-probe.yaml
     keys:
       - network_config.enabled
       - system_probe_config.enabled
       - runtime_security_config.enabled
-  - path: /etc/datadog-agent/datadog.yaml
+  - path: ${DD_CONF_DIR}/datadog.yaml
     keys:
       - software_inventory.enabled
 condition_config_none:
-  - path: /etc/datadog-agent/system-probe.yaml
+  - path: ${DD_CONF_DIR}/system-probe.yaml
     keys:
       - system_probe_config.external
 restart: on-failure

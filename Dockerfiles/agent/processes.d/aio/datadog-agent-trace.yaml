@@ -2,13 +2,13 @@
 description: Datadog Trace Agent
 command: /opt/datadog-agent/embedded/bin/trace-loader
 args:
-  - /etc/datadog-agent/datadog.yaml
+  - ${DD_CONF_DIR}/datadog.yaml
   - /opt/datadog-agent/embedded/bin/trace-agent
-  - --config=/etc/datadog-agent/datadog.yaml
+  - --config=${DD_CONF_DIR}/datadog.yaml
 auto_start: true
 condition_path_exists: /opt/datadog-agent/embedded/bin/trace-agent
 condition_config_any:
-  - path: /etc/datadog-agent/datadog.yaml
+  - path: ${DD_CONF_DIR}/datadog.yaml
     keys:
       - apm_config.enabled
       - apm_config.error_tracking_standalone.enabled
