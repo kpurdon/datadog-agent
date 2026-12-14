@@ -81,9 +81,10 @@ issues; once the worker took a change, though, a later report of the same issue 
 it, so a stalled worker can apply and log both. Once the store restored its saved issues, it knows
 every issue it holds: a resolution of an unknown issue, which it neither holds, nor has pending, nor
 resolved within the last day, changes nothing, so it is accepted and dropped. Before restore, it
-can't tell a saved issue from an unknown one, so such resolutions are kept until restore, with a
-bound of their own, 10000, so that new issues can't crowd them out; one that replaces a pending report
-counts against the report's issue type limit instead. A repeated pending resolution adds nothing.
+can't tell a saved issue from an unknown one, so such resolutions wait for restore, which drops
+those of issues it didn't restore, with the report of a new issue they replaced, before the worker
+starts. While waiting, they have a bound of their own, 10000, so that new issues can't crowd them out;
+one that replaces a pending report counts against the report's issue type limit instead. A repeated pending resolution adds nothing.
 Retrying the resolution of an issue resolved within the last day, to recover a lost notification,
 isn't bounded, and sends the resolution again. Egress, which sends resolutions to
 the intake, only learns of them through that notification: one lost while egress is busy leaves the

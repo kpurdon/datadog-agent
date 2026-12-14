@@ -365,8 +365,9 @@ func (h *healthPlatformImpl) admitResolveAll() bool {
 	return true
 }
 
-// markRestored records the restored issues, unless a change admitted before restore already gave them a base. From
-// then on, admission knows every issue the store holds.
+// markRestored records the restored issues, unless a change admitted before restore already gave them a base, and
+// drops the resolutions admitted while loading of issues the store doesn't hold. From then on, admission knows every
+// issue the store holds, and the worker only gets resolutions that may change something.
 func (h *healthPlatformImpl) markRestored(active map[string]string, resolved map[string]time.Time) {
 	h.pendingMu.Lock()
 	defer h.pendingMu.Unlock()
@@ -393,6 +394,15 @@ func (h *healthPlatformImpl) markRestored(active map[string]string, resolved map
 		if e.base == baseUnknown {
 			e.base, e.resolvedAt = baseResolved, at
 			s.reclassify(e)
+		}
+	}
+	for id, e := range s.entries {
+		// A resolution admitted while loading of an issue restore didn't give a base: the store doesn't hold it, so
+		// there is nothing to resolve. Like a resolution of an unknown issue admitted once restored, it is dropped,
+		// along with the report of a new issue it replaced.
+		if e.base == baseUnknown && e.pending == pendingResolve {
+			s.cancel(e)
+			delete(s.entries, id)
 		}
 	}
 }
@@ -507,7 +517,9 @@ func (s *pendingState) take() (resolveAll bool, changes []takenChange, barriers 
 		case e.base == baseHeld:
 			e.base, e.heldName, e.resolvedAt = baseResolved, "", now // noteResolved records its ResolvedAt
 		default:
-			delete(s.entries, e.id) // noteResolved records it, if the store had it
+			// An unknown issue: only before restore, as markRestored drops these resolutions and the store starts
+			// the worker after it.
+			delete(s.entries, e.id)
 		}
 		e.pending, e.issue, e.elem = pendingNone, nil, nil
 		e.charged, e.chargedType, e.unknown, e.retry = false, "", false, false

@@ -2036,6 +2036,33 @@ func TestRestoreReclassifiesEarlyResolutions(t *testing.T) {
 	assert.Zero(t, h.pendingState.unknownResolutions, "restore knows both issues")
 }
 
+// TestRestoreDropsResolutionsOfIssuesItDoesntHold verifies that resolutions made while loading wait for restore, which
+// drops those of issues the store doesn't hold, including a new issue reported then resolved, and keeps the others:
+// none of the dropped ones reaches the worker or counts against a bound.
+func TestRestoreDropsResolutionsOfIssuesItDoesntHold(t *testing.T) {
+	h := newUnstartedTestStore(t)
+	require.NoError(t, h.ResolveIssue("unknown:1"))
+	require.NoError(t, h.ReportIssue(&healthplatformpayload.Issue{Id: "new:1", IssueName: "t", IssueType: "t"}))
+	require.NoError(t, h.ResolveIssue("new:1"))
+	require.NoError(t, h.ResolveIssue("active:1"))
+	assert.Equal(t, []pendingKind{pendingResolve, pendingResolve, pendingResolve}, pendingStates(h),
+		"while loading, every resolution waits for restore")
+
+	require.NoError(t, h.restorePersistedState(&PersistedState{
+		Version: persistedStateVersion,
+		Issues:  map[string]*PersistedIssue{"active:1": {IssueType: "t", State: IssueStateActive}},
+	}))
+	assert.Equal(t, []pendingKind{pendingResolve}, pendingStates(h), "only the resolution of the saved issue is kept")
+	kind, _ := pendingKindOf(h, "active:1")
+	assert.Equal(t, pendingResolve, kind)
+	assert.Equal(t, 1, entryCount(h), "the dropped resolutions leave no entry")
+	h.pendingMu.Lock()
+	defer h.pendingMu.Unlock()
+	assert.Zero(t, h.pendingState.unknownResolutions)
+	assert.Zero(t, h.pendingState.newTotal, "the new issue's report no longer counts")
+	assert.Empty(t, h.pendingState.newPerType)
+}
+
 // TestEarlyReportAndResolutionSurviveResolveAll verifies that a report then resolution made before restore, whose
 // resolution kept the report's charge, still resends the resolution of a saved resolved issue when ResolveAllIssues
 // follows it.
