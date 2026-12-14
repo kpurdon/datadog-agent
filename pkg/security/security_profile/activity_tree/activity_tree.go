@@ -1468,6 +1468,8 @@ func (at *ActivityTree) EvictImageTag(imageTag string) {
 			shouldRemove = true
 		}
 		if shouldRemove {
+			// the sample cookies that point to it must see it as orphaned
+			ua.clearSubtreeSeen()
 			at.UnattributedActivity = nil
 		}
 	}
@@ -1679,6 +1681,8 @@ func (at *ActivityTree) EvictUnusedNodes(before time.Time, filepathsInProcessCac
 			totalEvicted++
 		}
 		if remove {
+			// the sample cookies that point to it must see it as orphaned
+			ua.clearSubtreeSeen()
 			at.UnattributedActivity = nil
 		}
 	}
