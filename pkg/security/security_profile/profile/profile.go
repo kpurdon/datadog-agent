@@ -1030,14 +1030,15 @@ func (p *Profile) recordVersionSyscallsLocked(imageTag string, syscalls []model.
 }
 
 // EvictUnusedNodesLocked runs the eviction tick on the tree of the profile, and records the versions the process
-// cache kept alive as seen now. Callers must hold p's lock.
+// cache kept alive as seen now. Returns the number of (node, image tag) entries evicted (see
+// ActivityTree.NodeEntries). Callers must hold p's lock.
 func (p *Profile) EvictUnusedNodesLocked(before time.Time, filepathsInProcessCache map[activity_tree.ImageProcessKey]bool, profileImageName string) int {
 	now := time.Now()
-	evicted, refreshed := p.ActivityTree.EvictUnusedNodesAt(before, now, filepathsInProcessCache, profileImageName)
+	_, evictedEntries, refreshed := p.ActivityTree.EvictUnusedNodesAt(before, now, filepathsInProcessCache, profileImageName)
 	for _, imageTag := range refreshed {
 		p.recordVersionSeenLocked(imageTag, now)
 	}
-	return evicted
+	return evictedEntries
 }
 
 // AddVersionContext adds a new version context to the profile

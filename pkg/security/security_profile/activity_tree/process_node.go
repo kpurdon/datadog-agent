@@ -514,21 +514,24 @@ func (pn *ProcessNode) InsertDNSEvent(evt *model.Event, imageTagID uint64, gener
 		// the DNS node is above the request of the event: it only gets the tag, and catches up with the last seen
 		// of its requests at the next sync
 		dnsNode.MatchedRules = model.AppendMatchedRule(dnsNode.MatchedRules, evt.Rules)
-		if dnsNode.ensureImageTag(imageTagID, evt.ResolveEventTime(), stats) {
-			stats.markTagAdded()
-		}
+		dnsNode.ensureImageTag(imageTagID, evt.ResolveEventTime(), stats)
 
 		// look for the DNS request type
 		for i, req := range dnsNode.Requests {
 			if req.Question.Type == evt.DNS.Question.Type {
+				// the request is the node of the event: it counts as added when it gets the tag
 				if evt.DNS.Response == nil {
-					req.refreshImageTag(imageTagID, evt.ResolveEventTime(), stats)
+					if req.refreshImageTag(imageTagID, evt.ResolveEventTime(), stats) {
+						stats.markTagAdded()
+					}
 					return false, &req.NodeBase
 				}
 				// enrich the known question with the answers of this response. This deliberately still reports
 				// "nothing new": see DNSNode.mergeDNSResponse.
 				sizeBefore := dnsNode.size()
-				req.AppendImageTagID(imageTagID, evt.ResolveEventTime())
+				if _, added := req.AppendImageTagID(imageTagID, evt.ResolveEventTime()); added {
+					stats.markTagAdded()
+				}
 				dnsNode.mergeDNSResponse(i, evt.DNS.Response)
 				stats.SizeBytes += dnsNode.size() - sizeBefore
 				return false, &req.NodeBase
