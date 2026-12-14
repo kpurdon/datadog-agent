@@ -672,7 +672,9 @@ const (
 
 // TestZZHostRootUnreadable checks that a host scan of a root the Agent cannot
 // read fails, where it went out as an empty SBOM that removed every package of
-// the host. It runs last, as it restarts the Agent on another root.
+// the host, and that a flare then keeps the host SBOM sent before the failure.
+// The root, a copy of the OS package records of the host, closes after a good
+// scan. It runs last, as it restarts the Agent on another root.
 func (s *hostInstallUsageSuite) TestZZHostRootUnreadable() {
 	host := s.Env().RemoteHost
 	hostname := strings.TrimSpace(host.MustExecute("sudo datadog-agent hostname"))
@@ -680,7 +682,9 @@ func (s *hostInstallUsageSuite) TestZZHostRootUnreadable() {
 		host.MustExecute("sudo rm -f " + hostRootDropIn + " && sudo systemctl daemon-reload && sudo systemctl restart datadog-agent")
 	})
 	host.MustExecute(fmt.Sprintf(`set -e
-sudo install -d -m 0700 %[1]s
+sudo install -d -m 0755 %[1]s %[1]s/etc %[1]s/var/lib/dpkg
+sudo cp /etc/os-release %[1]s/etc/
+sudo cp /var/lib/dpkg/status %[1]s/var/lib/dpkg/
 sudo mkdir -p %[2]s
 printf '[Service]\nEnvironment=DOCKER_DD_AGENT=true\nEnvironment=HOST_ROOT=%[1]s\n' | sudo tee %[3]s >/dev/null
 sudo systemctl daemon-reload
@@ -689,12 +693,27 @@ sudo systemctl stop datadog-agent`, closedHostRoot, path.Dir(hostRootDropIn), ho
 	stopped := time.Unix(s.hostInt("date +%s"), 0)
 	host.MustExecute("sudo systemctl start datadog-agent")
 
-	s.EventuallyWithTf(func(c *assert.CollectT) {
+	if !s.EventuallyWithTf(func(c *assert.CollectT) {
+		agg := fetchSBOMs(c, s.Fakeintake)
+		scanned := false
+		for _, p := range agg.GetPayloadsByName(hostname) {
+			if p.GetType() == sbom.SBOMSourceType_HOST_FILE_SYSTEM && !p.GetGeneratedAt().AsTime().Before(stopped) && p.Status == sbom.SBOMStatus_SUCCESS && p.GetCyclonedx() != nil {
+				scanned = true
+			}
+		}
+		assert.Truef(c, scanned, "no host SBOM of %s since the restart yet", closedHostRoot)
+	}, 6*time.Minute, 15*time.Second, "the host scan of %s never went out in full", closedHostRoot) {
+		return
+	}
+	host.MustExecute("sudo chmod 0700 " + closedHostRoot)
+	closed := time.Unix(s.hostInt("date +%s"), 0)
+
+	if !s.EventuallyWithTf(func(c *assert.CollectT) {
 		agg := fetchSBOMs(c, s.Fakeintake)
 		var failed []string
 		for _, id := range agg.GetNames() {
 			for _, p := range agg.GetPayloadsByName(id) {
-				if p.GetType() != sbom.SBOMSourceType_HOST_FILE_SYSTEM || p.GetGeneratedAt().AsTime().Before(stopped) {
+				if p.GetType() != sbom.SBOMSourceType_HOST_FILE_SYSTEM || p.GetGeneratedAt().AsTime().Before(closed) {
 					continue
 				}
 				if !assert.Equalf(c, sbom.SBOMStatus_FAILED, p.Status, "the host SBOM of %s scanned at %s went out as %s", id, p.GetGeneratedAt().AsTime(), p.Status) {
@@ -704,8 +723,11 @@ sudo systemctl stop datadog-agent`, closedHostRoot, path.Dir(hostRootDropIn), ho
 				failed = append(failed, p.GetError())
 			}
 		}
-		require.NotEmptyf(c, failed, "no failed host SBOM since the restart yet")
+		require.NotEmptyf(c, failed, "no failed host SBOM since %s closed yet", closedHostRoot)
 		assert.Contains(c, failed[0], closedHostRoot)
 		assert.Contains(c, failed[0], "permission denied")
-	}, 5*time.Minute, 15*time.Second, "the host scan of %s never failed", closedHostRoot)
+	}, 5*time.Minute, 15*time.Second, "the host scan of %s never failed", closedHostRoot) {
+		return
+	}
+	s.assertFlareKeepsSBOMAfterFailure(closedHostRoot)
 }

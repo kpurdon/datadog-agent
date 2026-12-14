@@ -13,45 +13,54 @@ import (
 	"fmt"
 	"io"
 	"sync"
-	"time"
 
 	"github.com/DataDog/agent-payload/v5/cyclonedx_v1_4"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/DataDog/datadog-agent/comp/core/config"
 	flaretypes "github.com/DataDog/datadog-agent/comp/core/flare/types"
-	"github.com/DataDog/datadog-agent/pkg/sbom"
-	"github.com/DataDog/datadog-agent/pkg/sbom/scanner"
+	"github.com/DataDog/datadog-agent/pkg/sbom/collectors"
 )
 
-// FlareProvider adds a host SBOM to the flare.
+// FlareProvider adds to flares the host SBOM that the sbom check sent last.
 type FlareProvider struct {
 	Config config.Component
 }
 
-// lastScan holds the outcome of the last scan that the scanner's queue ran on
-// the host, for flares: its SBOM, as gzipped CycloneDX protobuf that lastSBOM
-// turns into JSON, or the error to report in its place.
-var lastScan struct {
+// lastSent holds what RecordSent keeps: the last host SBOM sent in full, as
+// gzipped CycloneDX protobuf, and the errors that came after it. An SBOM that
+// fails to encode leaves its error until a later one encodes.
+var lastSent struct {
 	sync.Mutex
-	sbom []byte
-	err  error
+	sbom      []byte
+	scanErr   error
+	encodeErr error
 }
 
-// recordScan keeps the outcome of result, a host scan, for flares. When it
-// can't encode the SBOM, it keeps an error in its place and returns the cause.
-func recordScan(result sbom.ScanResult) error {
+// RecordSent keeps for flares what the sbom check sends for the host: bom when
+// the SBOM goes out in full, or scanErr when the scan failed. A heartbeat
+// passes neither and clears the error of an earlier scan.
+func RecordSent(bom *cyclonedx_v1_4.Bom, scanErr error) {
 	var data []byte
-	var err, kept error
-	if result.Error != nil {
-		kept = fmt.Errorf("the last host scan failed: %w", result.Error)
-	} else if data, err = gzipSBOM(result.Report.ToCycloneDX()); err != nil {
-		kept = fmt.Errorf("unable to keep the SBOM of the last host scan: %w", err)
+	var encodeErr error
+	if scanErr == nil && bom != nil {
+		if data, encodeErr = gzipSBOM(bom); encodeErr != nil {
+			encodeErr = fmt.Errorf("unable to keep the host SBOM last sent: %w", encodeErr)
+		}
 	}
-	lastScan.Lock()
-	lastScan.sbom, lastScan.err = data, kept
-	lastScan.Unlock()
-	return err
+
+	lastSent.Lock()
+	defer lastSent.Unlock()
+	switch {
+	case scanErr != nil:
+		lastSent.scanErr = fmt.Errorf("the last host scan failed: %w", scanErr)
+	case bom == nil:
+		lastSent.scanErr = nil
+	case encodeErr != nil:
+		lastSent.scanErr, lastSent.encodeErr = nil, encodeErr
+	default:
+		lastSent.sbom, lastSent.scanErr, lastSent.encodeErr = data, nil, nil
+	}
 }
 
 // gzipSBOM returns bom as gzipped protobuf.
@@ -71,18 +80,9 @@ func gzipSBOM(bom *cyclonedx_v1_4.Bom) ([]byte, error) {
 	return bytes.Clone(b.Bytes()), nil
 }
 
-// lastSBOM returns the SBOM that recordScan kept last, as CycloneDX JSON, or
-// the error it kept in its place. Both are nil before the first scan ends.
-func lastSBOM() ([]byte, error) {
-	lastScan.Lock()
-	z, keptErr := lastScan.sbom, lastScan.err
-	lastScan.Unlock()
-	if keptErr != nil {
-		return nil, keptErr
-	}
-	if z == nil {
-		return nil, nil
-	}
+// decodeSBOM returns as indented CycloneDX JSON the SBOM that gzipSBOM encoded
+// into z.
+func decodeSBOM(z []byte) ([]byte, error) {
 	zr, err := gzip.NewReader(bytes.NewReader(z))
 	if err != nil {
 		return nil, err
@@ -98,46 +98,32 @@ func lastSBOM() ([]byte, error) {
 	return json.MarshalIndent(&bom, "", "  ")
 }
 
-// ProvideFlare adds the host SBOM of the last scan that the scanner's queue
-// ran, at startup or on the hourly refresh, or returns the error of that scan
-// or of the encoding of its SBOM. Before the first one ends, it scans the
-// host, for up to 10 seconds, where the build has a host collector.
-func (p *FlareProvider) ProvideFlare(ctx context.Context, fb flaretypes.FlareBuilder) error {
-	if !p.Config.GetBool("sbom.host.enabled") {
+// ProvideFlare adds the host SBOM that the sbom check sent last, and notes in
+// the flare log the errors kept beside it, or that the first host SBOM has yet
+// to go out. It acts only where the configuration and the build scan the host.
+func (p *FlareProvider) ProvideFlare(_ context.Context, fb flaretypes.FlareBuilder) error {
+	if !p.Config.GetBool("sbom.enabled") || !p.Config.GetBool("sbom.host.enabled") || collectors.GetHostScanner() == nil {
 		return nil
 	}
 
-	data, err := lastSBOM()
+	lastSent.Lock()
+	z, scanErr, encodeErr := lastSent.sbom, lastSent.scanErr, lastSent.encodeErr
+	lastSent.Unlock()
+
+	for _, err := range []error{encodeErr, scanErr} {
+		if err != nil {
+			_ = fb.Logf("host-sbom.json: %v", err)
+		}
+	}
+	if z == nil {
+		if scanErr == nil && encodeErr == nil {
+			_ = fb.Logf("host-sbom.json: the first host SBOM has yet to go out")
+		}
+		return nil
+	}
+	data, err := decodeSBOM(z)
 	if err != nil {
 		return err
 	}
-	if data != nil {
-		return fb.AddFileWithoutScrubbing("host-sbom.json", data)
-	}
-
-	globalScanner := scanner.GetGlobalScanner()
-	if globalScanner == nil {
-		return nil
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, time.Second*10)
-	defer cancel()
-
-	scanRequest := NewHostScanRequest()
-	collector := globalScanner.GetCollector(scanRequest.Collector())
-	if collector == nil {
-		return nil
-	}
-	scanResult := globalScanner.PerformScan(ctx, scanRequest, collector)
-	if scanResult.Error != nil {
-		return scanResult.Error
-	}
-
-	cycloneDX := scanResult.Report.ToCycloneDX()
-	jsonContent, err := json.MarshalIndent(cycloneDX, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return fb.AddFileWithoutScrubbing("host-sbom.json", jsonContent)
+	return fb.AddFileWithoutScrubbing("host-sbom.json", data)
 }

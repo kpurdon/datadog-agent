@@ -9,7 +9,11 @@ package sbom
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"testing"
@@ -30,6 +34,7 @@ import (
 
 	"github.com/DataDog/datadog-agent/comp/core"
 	configcomp "github.com/DataDog/datadog-agent/comp/core/config"
+	"github.com/DataDog/datadog-agent/comp/core/flare/helpers"
 	log "github.com/DataDog/datadog-agent/comp/core/log/def"
 	logmock "github.com/DataDog/datadog-agent/comp/core/log/mock"
 	taggerfxmock "github.com/DataDog/datadog-agent/comp/core/tagger/fx-mock"
@@ -42,6 +47,7 @@ import (
 	"github.com/DataDog/datadog-agent/pkg/aggregator/mocksender"
 	pkgconfigmock "github.com/DataDog/datadog-agent/pkg/config/mock"
 	"github.com/DataDog/datadog-agent/pkg/sbom"
+	"github.com/DataDog/datadog-agent/pkg/sbom/collectors/host"
 	sbomscanner "github.com/DataDog/datadog-agent/pkg/sbom/scanner"
 	"github.com/DataDog/datadog-agent/pkg/util/fxutil"
 	"github.com/DataDog/datadog-agent/pkg/util/hostname"
@@ -1261,6 +1267,120 @@ func TestProcessHostUsage(t *testing.T) {
 		require.NotNil(t, entity.GetCyclonedx())
 		assert.Equal(t, "1700000000", lastSeenRunning(entity.GetCyclonedx(), "bash"))
 	})
+}
+
+// TestHostSBOMForFlare checks that a flare carries the host SBOM the check sent
+// last, its runtime usage included, and the error of a failed host scan until
+// the next send. A host SBOM waiting in the queue, or one that fails to
+// encode, leaves the flare as it was.
+func TestHostSBOMForFlare(t *testing.T) {
+	provider := &host.FlareProvider{Config: configcomp.NewMockWithOverrides(t, map[string]interface{}{
+		"sbom.enabled":      true,
+		"sbom.host.enabled": true,
+	})}
+	// flare returns the host-sbom.json of a new flare, or "", and its log.
+	flare := func(t *testing.T) (string, string) {
+		t.Helper()
+		fb := helpers.NewFlareBuilderMock(t, false)
+		require.NoError(t, provider.ProvideFlare(t.Context(), fb))
+		log, err := os.ReadFile(filepath.Join(fb.Root, "flare_creation.log"))
+		require.NoError(t, err)
+		data, err := os.ReadFile(filepath.Join(fb.Root, "host-sbom.json"))
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", string(log)
+		}
+		require.NoError(t, err)
+		return string(data), string(log)
+	}
+	asJSON := func(t *testing.T, bom *cyclonedx_v1_4.Bom) string {
+		t.Helper()
+		data, err := json.MarshalIndent(bom, "", "  ")
+		require.NoError(t, err)
+		return string(data)
+	}
+	sender := mocksender.NewMockSender(t, "")
+	sender.On("EventPlatformEvent", mock.Anything, mock.Anything).Return()
+	// send hands the next entity p queued to the callback of the queue.
+	send := func(p *processor) *model.SBOMEntity {
+		entity := <-p.queue
+		sendBatch(sender, "host", "", []*model.SBOMEntity{entity})
+		return entity
+	}
+	usage := &cyclonedx_v1_4.Bom{Components: []*cyclonedx_v1_4.Component{{
+		Name:       "bash",
+		Version:    "5.2.26-6.el10",
+		Properties: []*cyclonedx_v1_4.Property{{Name: sbom.LastAccessProperty, Value: pointer.Ptr("1700000000")}},
+	}}}
+	scanned := time.Unix(1700000000, 0)
+	const failed = "host-sbom.json: the last host scan failed: rpmdb unreadable"
+
+	p := &processor{
+		queue:                 make(chan *model.SBOMEntity, 4),
+		hostname:              "host",
+		hostHeartbeatValidity: time.Hour,
+	}
+	p.processHostUsage(usage)
+	p.processHostScanResult(newHostScan(scanned))
+	sent := send(p).GetCyclonedx()
+	require.NotNil(t, sent)
+	require.Equal(t, "1700000000", lastSeenRunning(sent, "bash"))
+	want := asJSON(t, sent)
+	got, log := flare(t)
+	assert.Equal(t, want, got, "the flare holds the host SBOM sent, usage included")
+	assert.NotContains(t, log, "host-sbom.json")
+
+	p.processHostScanResult(newHostScan(scanned.Add(time.Minute)))
+	require.True(t, send(p).GetHeartbeat())
+	got, log = flare(t)
+	assert.Equal(t, want, got, "a heartbeat leaves the host SBOM")
+	assert.NotContains(t, log, "host-sbom.json")
+
+	p.processHostScanResult(sbom.ScanResult{Error: errors.New("rpmdb unreadable"), CreatedAt: scanned.Add(2 * time.Minute)})
+	require.Equal(t, model.SBOMStatus_FAILED, send(p).GetStatus())
+	got, log = flare(t)
+	assert.Equal(t, want, got, "a failed scan leaves the host SBOM")
+	assert.Contains(t, log, failed)
+
+	p.processHostScanResult(newHostScan(scanned.Add(3 * time.Minute)))
+	require.True(t, send(p).GetHeartbeat(), "the next scan of the same packages is a heartbeat")
+	got, log = flare(t)
+	assert.Equal(t, want, got)
+	assert.NotContains(t, log, failed, "the heartbeat clears the failure")
+
+	// protobuf refuses a string that is invalid UTF-8.
+	p.processHostScanResult(sbom.ScanResult{
+		Report:    hostReport{id: "sha256:latin1", bom: &cyclonedx_v1_4.Bom{Components: []*cyclonedx_v1_4.Component{{Name: "caf\xe9", Version: "1"}}}},
+		CreatedAt: scanned.Add(4 * time.Minute),
+		Duration:  time.Second,
+	})
+	got, _ = flare(t)
+	assert.Equal(t, want, got, "a host SBOM waiting in the queue leaves the flare")
+	require.NotNil(t, send(p).GetCyclonedx())
+	got, _ = flare(t)
+	assert.Equal(t, want, got, "a host SBOM that failed to encode leaves the flare")
+	sender.AssertNumberOfCalls(t, "EventPlatformEvent", 4)
+
+	// The first scan of a check that waits for usage goes out when usage comes.
+	held := &processor{
+		queue:                 make(chan *model.SBOMEntity, 4),
+		hostname:              "host",
+		hostHeartbeatValidity: time.Hour,
+		usageEnrichment:       true,
+	}
+	held.processHostScanResult(sbom.ScanResult{
+		Report:    hostReport{id: "sha256:shells", bom: &cyclonedx_v1_4.Bom{Components: shellPackages()}},
+		CreatedAt: scanned.Add(5 * time.Minute),
+		Duration:  time.Second,
+	})
+	assert.Empty(t, held.queue)
+	got, _ = flare(t)
+	assert.Equal(t, want, got, "a scan waiting for usage leaves the host SBOM sent before it")
+
+	held.processHostUsage(usage)
+	released := send(held).GetCyclonedx()
+	require.NotNil(t, released)
+	got, _ = flare(t)
+	assert.Equal(t, asJSON(t, released), got)
 }
 
 // TestProcessProcfsScanGoesOutInFull checks that a container scan listing the

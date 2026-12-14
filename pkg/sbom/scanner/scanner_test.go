@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -429,62 +428,6 @@ func TestRetryLogic_ImageDeleted(t *testing.T) {
 		// Ensure the collector is stopped
 		synctest.Wait()
 		mockCollector.AssertCalled(t, "Shutdown")
-	})
-}
-
-// TestPerformScanReturnsWhenContextEnds checks that a scan waiting for the
-// scan in progress returns the error of its context once the context ends.
-func TestPerformScanReturnsWhenContextEnds(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		release := make(chan struct{})
-		collector := collectors.NewMockCollector()
-		collector.On("Scan", mock.Anything, mock.Anything).Run(func(mock.Arguments) { <-release }).Return(sbom.ScanResult{})
-		scanner := NewScanner(configmock.New(t), nil, option.None[workloadmeta.Component]())
-		defer scanner.scanQueue.ShutDown()
-
-		go scanner.PerformScan(context.Background(), &scanRequest{id: "first"}, collector)
-		synctest.Wait()
-
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		results := make(chan *sbom.ScanResult, 1)
-		go func() { results <- scanner.PerformScan(ctx, &scanRequest{id: "second"}, collector) }()
-		select {
-		case result := <-results:
-			assert.ErrorIs(t, result.Error, context.DeadlineExceeded)
-			assert.Equal(t, "second", result.RequestID)
-		case <-time.After(2 * time.Minute):
-			t.Error("PerformScan waited for the scan in progress past the end of its context")
-		}
-		close(release)
-	})
-}
-
-// TestPerformScanRunsOneScanAtATime checks that concurrent scans wait for each
-// other.
-func TestPerformScanRunsOneScanAtATime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		entered := make(chan string, 4)
-		release := make(chan struct{})
-		collector := collectors.NewMockCollector()
-		collector.On("Scan", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-			entered <- args.Get(1).(sbom.ScanRequest).ID()
-			<-release
-		}).Return(sbom.ScanResult{})
-		scanner := NewScanner(configmock.New(t), nil, option.None[workloadmeta.Component]())
-		defer scanner.scanQueue.ShutDown()
-
-		var wg sync.WaitGroup
-		for i := range 4 {
-			wg.Go(func() { scanner.PerformScan(context.Background(), &scanRequest{id: strconv.Itoa(i)}, collector) })
-		}
-		for range 4 {
-			synctest.Wait()
-			assert.Len(t, entered, 1, "scans ran at once")
-			<-entered
-			release <- struct{}{}
-		}
-		wg.Wait()
 	})
 }
 
@@ -930,58 +873,4 @@ func TestScanOSOnlyAfterTimeout(t *testing.T) {
 			})
 		})
 	}
-}
-
-// recordingCollector is a mock collector that keeps the results the scanner's
-// queue hands it.
-type recordingCollector struct {
-	*collectors.MockCollector
-	recorded chan sbom.ScanResult
-}
-
-func (c recordingCollector) RecordResult(result sbom.ScanResult) { c.recorded <- result }
-
-// TestRecordResult checks that the scanner's queue hands a ResultRecorder the
-// results of its scans, failed and successful.
-func TestRecordResult(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg := configmock.New(t)
-		cfg.Set("sbom.scan_queue.base_backoff", "200ms", model.SourceAgentRuntime)
-		cfg.Set("sbom.scan_queue.max_backoff", "600ms", model.SourceAgentRuntime)
-
-		mockCollector := collectors.NewMockCollector()
-		collector := recordingCollector{MockCollector: mockCollector, recorded: make(chan sbom.ScanResult, 2)}
-		resultCh := make(chan sbom.ScanResult, 2)
-		failResult := sbom.ScanResult{Error: errors.New("scan failed")}
-		okResult := sbom.ScanResult{Report: mockReport{id: "/"}}
-		mockCollector.On("Options").Return(sbom.ScanOptions{})
-		mockCollector.On("Scan", mock.Anything, mock.Anything).Return(failResult).Once()
-		mockCollector.On("Scan", mock.Anything, mock.Anything).Return(okResult).Once()
-		mockCollector.On("Channel").Return(resultCh)
-		mockCollector.On("Shutdown")
-		mockCollector.On("Type").Return(collectors.HostScanType)
-
-		scanner := NewScanner(cfg, map[string]collectors.Collector{"mock": collector}, option.None[workloadmeta.Component]())
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		scanner.Start(ctx)
-
-		require.NoError(t, scanner.Scan(&scanRequest{collectorName: "mock", id: "/", scanRequestType: sbom.ScanFilesystemType}))
-		receiveScanResult(t, resultCh, "failed scan")
-		receiveScanResult(t, resultCh, "retried scan")
-		for _, want := range []sbom.ScanResult{failResult, okResult} {
-			select {
-			case got := <-collector.recorded:
-				assert.Equal(t, want.Error, got.Error)
-				assert.Equal(t, want.Report, got.Report)
-			case <-time.After(5 * time.Second):
-				t.Fatal("a scan was not recorded")
-			}
-		}
-		select {
-		case got := <-collector.recorded:
-			t.Errorf("unexpected recorded result %v", got)
-		case <-time.After(time.Second):
-		}
-	})
 }

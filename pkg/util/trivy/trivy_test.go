@@ -683,7 +683,7 @@ func TestScanWithOSFallback(t *testing.T) {
 			wantCalls:    []call{{left: 30 * time.Second, analyzers: app}, {left: 30 * time.Second, analyzers: osOnly}},
 		},
 		{
-			name:         "budget of a flare",
+			name:         "ten seconds left",
 			analyzers:    app,
 			timeout:      10 * time.Second,
 			scans:        []func(context.Context) (*types.Report, error){block, finish(osReport)},

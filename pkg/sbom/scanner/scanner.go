@@ -64,9 +64,6 @@ type Scanner struct {
 	disk      filesystem.Disk
 	// scanQueue is the workqueue used to process scan requests
 	scanQueue workqueue.TypedRateLimitingInterface[sbom.ScanRequest]
-	// scanSlot holds a token while a scan runs: a flare's PerformScan waits
-	// for the queue's scan, which caps the scanner at the memory of one scan.
-	scanSlot chan struct{}
 
 	wmeta      option.Option[workloadmeta.Component]
 	collectors map[string]collectors.Collector
@@ -86,7 +83,6 @@ func NewScanner(cfg config.Component, collectors map[string]collectors.Collector
 				MetricsProvider: telemetry.QueueMetricsProvider,
 			},
 		),
-		scanSlot:   make(chan struct{}, 1),
 		disk:       filesystem.NewDisk(),
 		wmeta:      wmeta,
 		collectors: collectors,
@@ -315,9 +311,6 @@ func (s *Scanner) processScan(ctx context.Context, request sbom.ScanRequest, img
 	if s.keepPublishedSBOM(request, collector, result, osFallback, errorType) {
 		return
 	}
-	if r, ok := collector.(collectors.ResultRecorder); ok {
-		r.RecordResult(*result)
-	}
 	sendResult(ctx, request.ID(), result, collector)
 	s.handleScanResult(result, collector, request, errorType, osFallback)
 }
@@ -375,16 +368,9 @@ func (s *Scanner) checkDiskSpace(imgMeta *workloadmeta.ContainerImageMetadata, c
 	return result
 }
 
-// PerformScan runs request with collector once the scan in progress ends, or
-// returns the error of ctx if ctx ends first.
+// PerformScan runs request with collector, and stamps the result with the
+// start and the duration of the scan.
 func (s *Scanner) PerformScan(ctx context.Context, request sbom.ScanRequest, collector collectors.Collector) *sbom.ScanResult {
-	select {
-	case s.scanSlot <- struct{}{}:
-	case <-ctx.Done():
-		return &sbom.ScanResult{RequestID: request.ID(), Error: ctx.Err()}
-	}
-	defer func() { <-s.scanSlot }()
-
 	createdAt := time.Now()
 	scanResult := collector.Scan(ctx, request)
 	scanResult.CreatedAt = createdAt
