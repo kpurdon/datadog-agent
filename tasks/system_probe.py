@@ -90,8 +90,6 @@ CURRENT_ARCH = arch_mapping.get(platform.machine(), "x64")
 # this version should be kept in sync with the one in the agent omnibus build
 LIBPCAP_VERSION = "1.10.5"
 
-TEST_HELPER_CBINS = ["cudasample"]
-
 RUST_BINARIES = [
     "pkg/discovery/module/rust",
 ]
