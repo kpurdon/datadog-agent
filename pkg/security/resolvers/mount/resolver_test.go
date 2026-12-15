@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -969,6 +970,248 @@ func TestProcfsSyncPreservesBtrfsBindRoot(t *testing.T) {
 	rootPath, _, _, err = mr.ResolveMountRoot(701, containerPid)
 	require.NoError(t, err)
 	assert.Equal(t, "/", rootPath)
+}
+
+func TestNormalizeSnapshotMountRootAndBtrfsSubvol(t *testing.T) {
+	const cgroupRelRoot = "/kubepods.slice/pod.slice/cri-containerd-abc.scope"
+	origGetRelPath := getDefaultRootCGroupRelPath
+	t.Cleanup(func() {
+		getDefaultRootCGroupRelPath = origGetRelPath
+	})
+
+	getDefaultRootCGroupRelPath = func() string { return cgroupRelRoot }
+	assert.Equal(t, cgroupRelRoot, normalizeSnapshotMountRoot("cgroup2", "/", "", false))
+	assert.Equal(t, cgroupRelRoot+"/sub", normalizeSnapshotMountRoot("cgroup2", "/sub", "", false))
+	assert.Equal(t, "/kubepods.slice/pod.slice", normalizeSnapshotMountRoot("cgroup2", "/..", "", false))
+	assert.Equal(t, "/", normalizeSnapshotMountRoot("nsfs", "net:[4026532200]", "", false))
+	assert.Equal(t, "/", normalizeSnapshotMountRoot("apparmorfs", "apparmorfs:[123]", "", false))
+
+	getDefaultRootCGroupRelPath = func() string { return "" }
+	assert.Equal(t, "/", normalizeSnapshotMountRoot("cgroup2", "/", "", false))
+	assert.Equal(t, "/sub", normalizeSnapshotMountRoot("cgroup2", "/sub", "", false))
+	assert.Equal(t, "/var/lib/foo", normalizeSnapshotMountRoot("ext4", "/var/lib/foo//deleted", "", false))
+	assert.Equal(t, "/", normalizeSnapshotMountRoot("ext4", "//deleted", "", false))
+
+	assert.Equal(t, "/var/log", normalizeSnapshotMountRoot("btrfs", "/@/var/log", "rw,subvolid=256,subvol=/@", true))
+	assert.Equal(t, "/", normalizeSnapshotMountRoot("btrfs", "/@", "rw,subvolid=256,subvol=/@", true))
+	assert.Equal(t, "/@home/user", normalizeSnapshotMountRoot("btrfs", "/@home/user", "rw,subvolid=256,subvol=/@", true))
+	assert.Equal(t, "/var/log", normalizeSnapshotMountRoot("btrfs", "/var/log", "rw,subvolid=5,subvol=/", true))
+	assert.Equal(t, "/@/var/log", normalizeSnapshotMountRoot("btrfs", "/@/var/log", "", false))
+}
+
+func TestParseStatmountMntOptsAndListmountBtrfsPreservation(t *testing.T) {
+	var fixed statmountFixed
+	fixed.Mask = StatmountSbBasic | StatmountMntBasic | StatmountMntRoot | StatmountMntPoint | StatmountFsType | StatmountMntOpts
+	fixed.SbDevMajor = 0
+	fixed.SbDevMinor = 53
+	fixed.MntID = 900
+	fixed.MntParentID = 800
+	fixed.MntIDOld = 701
+	fixed.MntParentIDOld = 700
+
+	buf := make([]byte, unsafe.Sizeof(fixed)+256)
+	offset := uint32(0)
+	appendStr := func(s string) uint32 {
+		start := offset
+		copy(buf[int(unsafe.Sizeof(fixed))+int(offset):], s)
+		offset += uint32(len(s)) + 1
+		return start
+	}
+	fixed.MntRoot = appendStr("/@/var/lib/kubelet")
+	fixed.MntPoint = appendStr("/var/lib/kubelet")
+	fixed.FsType = appendStr("btrfs")
+	fixed.MntOpts = appendStr("rw,relatime,subvolid=256,subvol=/@")
+	fixed.Size = uint32(unsafe.Sizeof(fixed)) + offset
+
+	rawFixed := (*[unsafe.Sizeof(fixed)]byte)(unsafe.Pointer(&fixed))[:]
+	copy(buf, rawFixed)
+
+	sm := parseStatmount(buf[:fixed.Size])
+	assert.Equal(t, "rw,relatime,subvolid=256,subvol=/@", sm.MntOpts)
+
+	mnt := newMountFromStatmount(&sm)
+	assert.Equal(t, "/var/lib/kubelet", mnt.RootStr)
+	assert.Equal(t, model.MountOriginListmount, mnt.Origin)
+
+	existing := &model.Mount{
+		MountID:        701,
+		MountIDUnique:  900,
+		NamespaceInode: 4026531840,
+		ParentPathKey:  model.PathKey{MountID: 700},
+		FSType:         "btrfs",
+		Path:           "/var/lib/kubelet",
+		RootStr:        "/var/lib/kubelet",
+		Origin:         model.MountOriginEvent,
+	}
+	pre611 := &model.Mount{
+		MountID:        701,
+		MountIDUnique:  900,
+		NamespaceInode: 4026531840,
+		ParentPathKey:  model.PathKey{MountID: 700},
+		FSType:         "btrfs",
+		Path:           "/var/lib/kubelet",
+		RootStr:        "/@/var/lib/kubelet",
+		Origin:         model.MountOriginListmount,
+	}
+	preserveBtrfsBindRoot(existing, pre611)
+	assert.Equal(t, "/var/lib/kubelet", pre611.RootStr)
+}
+
+func TestSameMountInstanceAuthoritativeUniqueIDAndVirtualRoot(t *testing.T) {
+	cgroupEvent := &model.Mount{
+		MountID:        35,
+		MountIDUnique:  1001,
+		NamespaceInode: 4026532200,
+		FSType:         "cgroup2",
+		RootStr:        "/kubepods.slice/pod.slice",
+		Origin:         model.MountOriginEvent,
+	}
+	cgroupSnapshot := &model.Mount{
+		MountID:        35,
+		MountIDUnique:  1001,
+		NamespaceInode: 4026532200,
+		FSType:         "cgroup2",
+		RootStr:        "/..",
+		Origin:         model.MountOriginListmount,
+	}
+	assert.True(t, sameMountInstance(cgroupEvent, cgroupSnapshot))
+
+	recycledUnique := &model.Mount{
+		MountID:        35,
+		MountIDUnique:  1002,
+		NamespaceInode: 4026532200,
+		FSType:         "cgroup2",
+		RootStr:        "/kubepods.slice/pod.slice",
+	}
+	assert.False(t, sameMountInstance(cgroupEvent, recycledUnique))
+
+	cgroupPre68A := *cgroupEvent
+	cgroupPre68A.MountIDUnique = 0
+	cgroupPre68B := *cgroupSnapshot
+	cgroupPre68B.MountIDUnique = 0
+	assert.True(t, sameMountInstance(&cgroupPre68A, &cgroupPre68B))
+
+	childOnCgroup := &model.Mount{
+		MountID:             36,
+		ParentMountIDUnique: 1001,
+		NamespaceInode:      4026532200,
+		ParentPathKey:       model.PathKey{MountID: 35},
+		MountPointStr:       "/other",
+		Origin:              model.MountOriginEvent,
+	}
+	assert.True(t, sameParentMountInstance(cgroupSnapshot, childOnCgroup))
+}
+
+func TestSyncMountIfStaleCircuitBreakerReplacementAndEviction(t *testing.T) {
+	const (
+		hostNs       = uint32(4026531840)
+		containerNs  = uint32(4026532200)
+		hostPid      = uint32(101)
+		containerPid = uint32(202)
+	)
+
+	fakeProc := t.TempDir()
+	origProcFSRoot := kernel.ProcFSRoot
+	kernel.ProcFSRoot = func() string { return fakeProc }
+	t.Cleanup(func() {
+		kernel.ProcFSRoot = origProcFSRoot
+	})
+
+	writeProcMountInfo := func(pid uint32, ns uint32, content string) string {
+		pidDir := filepath.Join(fakeProc, strconv.FormatUint(uint64(pid), 10))
+		require.NoError(t, os.MkdirAll(filepath.Join(pidDir, "ns"), 0o755))
+		nsLink := filepath.Join(pidDir, "ns", "mnt")
+		_ = os.Remove(nsLink)
+		require.NoError(t, os.Symlink(fmt.Sprintf("mnt:[%d]", ns), nsLink))
+		miPath := filepath.Join(pidDir, "mountinfo")
+		require.NoError(t, os.WriteFile(miPath, []byte(content), 0o644))
+		return miPath
+	}
+
+	hostMIPath := writeProcMountInfo(hostPid, hostNs,
+		"1 0 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n"+
+			"50 1 259:1 /bind /mnt/bind rw,relatime - ext4 /dev/nvme0n1p1 rw\n",
+	)
+	writeProcMountInfo(containerPid, containerNs,
+		"100 99 0:45 / / rw,relatime - overlay overlay rw\n",
+	)
+
+	mr, err := NewResolver(nil, nil, ResolverOpts{UseProcFS: true})
+	require.NoError(t, err)
+
+	require.NoError(t, mr.Insert(model.Mount{
+		MountID:        1,
+		NamespaceInode: hostNs,
+		Device:         (259 << 20) | 1,
+		FSType:         "ext4",
+		MountPointStr:  "/",
+		Path:           "/",
+		RootStr:        "/",
+		Origin:         model.MountOriginProcfs,
+	}))
+	require.NoError(t, mr.Insert(model.Mount{
+		MountID:        50,
+		ParentPathKey:  model.PathKey{MountID: 1},
+		NamespaceInode: hostNs,
+		Device:         (259 << 20) | 1,
+		FSType:         "ext4",
+		MountPointStr:  "/mnt/bind",
+		Path:           "/mnt/bind",
+		RootStr:        "/bind",
+		Origin:         model.MountOriginProcfs,
+	}))
+
+	replaced, confirmedSame, err := mr.SyncMountIfStale(50, hostPid, StaleMountReasonRootMismatch)
+	require.NoError(t, err)
+	assert.False(t, replaced)
+	assert.True(t, confirmedSame)
+	assert.Equal(t, int64(0), mr.StaleEvictions(StaleMountReasonRootMismatch))
+
+	require.NoError(t, os.Remove(hostMIPath))
+	replaced, confirmedSame, err = mr.SyncMountIfStale(50, hostPid, StaleMountReasonRootMismatch)
+	require.NoError(t, err)
+	assert.False(t, replaced)
+	assert.True(t, confirmedSame)
+
+	replaced, confirmedSame, err = mr.SyncMountIfStale(50, containerPid, StaleMountReasonRootMismatch)
+	require.Error(t, err)
+	assert.False(t, replaced)
+	assert.False(t, confirmedSame)
+	mnt50, _, _, err := mr.ResolveMount(50, hostPid)
+	require.NoError(t, err)
+	assert.Equal(t, "/mnt/bind", mnt50.Path)
+
+	writeProcMountInfo(hostPid, hostNs,
+		"1 0 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n"+
+			"76 1 0:60 / /tmp/recycled rw,relatime - tmpfs tmpfs rw\n",
+	)
+	require.NoError(t, mr.Insert(model.Mount{
+		MountID:        76,
+		ParentPathKey:  model.PathKey{MountID: 1},
+		NamespaceInode: hostNs,
+		Device:         (259 << 20) | 1,
+		FSType:         "ext4",
+		MountPointStr:  "/etc/passwd",
+		Path:           "/etc/passwd",
+		RootStr:        "/etc/passwd",
+		Origin:         model.MountOriginProcfs,
+	}))
+	replaced, confirmedSame, err = mr.SyncMountIfStale(76, hostPid, StaleMountReasonDeviceMismatch)
+	require.NoError(t, err)
+	assert.True(t, replaced)
+	assert.False(t, confirmedSame)
+	assert.Equal(t, int64(1), mr.StaleEvictions(StaleMountReasonDeviceMismatch))
+	mnt76, _, _, err := mr.ResolveMount(76, hostPid)
+	require.NoError(t, err)
+	assert.Equal(t, "tmpfs", mnt76.FSType)
+	assert.Equal(t, "/tmp/recycled", mnt76.Path)
+
+	writeProcMountInfo(hostPid, hostNs, "1 0 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n")
+	replaced, confirmedSame, err = mr.SyncMountIfStale(76, hostPid, StaleMountReasonUpperLayerMismatch)
+	require.Error(t, err)
+	assert.True(t, replaced)
+	assert.False(t, confirmedSame)
+	assert.Equal(t, int64(1), mr.StaleEvictions(StaleMountReasonUpperLayerMismatch))
 }
 
 func BenchmarkGetParentPath(b *testing.B) {

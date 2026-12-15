@@ -68,6 +68,11 @@ func (mr *NoOpResolver) ResolveMount(_ uint32, _ uint32) (*model.Mount, model.Mo
 	return nil, model.MountSourceUnknown, model.MountOriginUnknown, errors.New("not available")
 }
 
+// SyncMountIfStale refreshes a suspected stale mount at most once per mount instance
+func (mr *NoOpResolver) SyncMountIfStale(_ uint32, _ uint32, _ string) (bool, bool, error) {
+	return false, true, nil
+}
+
 // SendStats sends metrics about the current state of the mount resolver
 func (mr *NoOpResolver) SendStats() error {
 	return nil
