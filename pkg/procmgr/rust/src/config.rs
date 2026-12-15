@@ -547,24 +547,29 @@ where
             // Stop reading once a stop is requested. The rest of the scan would only be refused.
             return Err(stop_interrupted());
         }
-        match parsed {
-            Ok(config) => processes.push(ProcessDefinition { name, config }),
+        let failure = match parsed {
+            Ok(config) => {
+                processes.push(ProcessDefinition { name, config });
+                continue;
+            }
             Err(ParseFailure::Transient(e)) if strict => return Err(e),
-            Err(ParseFailure::Invalid(e)) if strict && entry_vanished(&e, &path) => {
-                return Err(e.context(format!(
-                    "{} was removed or replaced while the reload read it",
-                    path.display()
-                )));
+            Err(ParseFailure::Invalid(e)) if strict => {
+                if entry_vanished(&e, &path)? {
+                    return Err(e.context(format!(
+                        "{} was removed or replaced while the reload read it",
+                        path.display()
+                    )));
+                }
+                ParseFailure::Invalid(e)
             }
-            Err(failure) => {
-                let error = truncate_config_error(
-                    &format!("{:#}", failure.into_error()),
-                    STORED_CONFIG_ERROR_MAX_CHARS,
-                );
-                warn!("[{name}] skipping config: {error}");
-                invalid.push(InvalidConfigEntry { name, path, error });
-            }
-        }
+            Err(failure) => failure,
+        };
+        let error = truncate_config_error(
+            &format!("{:#}", failure.into_error()),
+            STORED_CONFIG_ERROR_MAX_CHARS,
+        );
+        warn!("[{name}] skipping config: {error}");
+        invalid.push(InvalidConfigEntry { name, path, error });
     }
 
     // `.yaml` and `.yml` share a file stem, so sibling files claim one catalog name. A valid file
@@ -617,20 +622,34 @@ fn stop_interrupted() -> anyhow::Error {
 }
 
 /// Whether a strict reload must refuse an entry whose read found nothing. A save that replaces
-/// the entry can leave it briefly missing, and an invalid entry would stop a running process.
-/// A dangling link is still an invalid entry. A check that fails or times out refuses too.
-fn entry_vanished(err: &anyhow::Error, path: &Path) -> bool {
+/// the entry (or a symlink's target) can leave it briefly missing, and an invalid entry would stop
+/// a running process. A confirmed dangling link is still an invalid entry. A check that fails or
+/// times out propagates its error so the reload is refused with the real cause.
+fn entry_vanished(err: &anyhow::Error, path: &Path) -> Result<bool> {
     let not_found = err
         .downcast_ref::<std::io::Error>()
-        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        .is_some_and(|err| err.kind() == ErrorKind::NotFound);
     if !not_found {
-        return false;
+        return Ok(false);
     }
     let owned = path.to_path_buf();
-    match crate::stop::bounded(path, move || std::fs::symlink_metadata(owned)) {
-        Ok(Ok(meta)) => !meta.file_type().is_symlink(),
-        Ok(Err(_)) | Err(_) => true,
-    }
+    crate::stop::bounded(path, move || {
+        let meta = match std::fs::symlink_metadata(&owned) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(true),
+            Err(err) => return Err(err),
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok(true);
+        }
+        match std::fs::metadata(&owned) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+            Ok(_) => Ok(true),
+        }
+    })
+    .and_then(|result| result)
+    .with_context(|| format!("cannot check config entry {}", path.display()))
 }
 
 fn parse_config(path: &Path) -> Result<ProcessConfig, ParseFailure> {
@@ -832,9 +851,10 @@ mod tests {
             dir: dir.path().to_path_buf(),
         };
 
-        // Each check consumes one count: the directory listing, the file read, then the stop check
-        // after the read. The stop is seen by that last check, so the read itself succeeds.
-        let _stop = crate::stop::testing::stop_after(2);
+        // Each check consumes one count: the directory check, the directory listing, the pre-read
+        // stop check, the file read, then the post-read stop check. The stop is seen by that last
+        // check, so `first.yaml` is read and the scan refuses instead of returning a partial catalog.
+        let _stop = crate::stop::testing::stop_after(4);
         let err = loader
             .try_load()
             .err()
@@ -1400,7 +1420,7 @@ condition_path_exists: /usr/bin/sleep
 
     #[test]
     fn an_invalid_config_directory_path_fails_a_reload() {
-        // A NUL byte fails the listing with InvalidInput on every platform, and as any user.
+        // A NUL byte fails the directory check with InvalidInput on every platform, and as any user.
         let loader = YamlConfigLoader {
             dir: PathBuf::from("procmgr\0config"),
         };
@@ -1936,14 +1956,14 @@ stderr: inherit
 
         let removed = dir.path().join("removed.yaml");
         assert!(
-            entry_vanished(&not_found(), &removed),
+            entry_vanished(&not_found(), &removed).unwrap(),
             "an entry that was removed must refuse the reload"
         );
 
         let replaced = dir.path().join("replaced.yaml");
         fs::write(&replaced, "command: /bin/true\n").unwrap();
         assert!(
-            entry_vanished(&not_found(), &replaced),
+            entry_vanished(&not_found(), &replaced).unwrap(),
             "a regular file that replaced the entry must refuse the reload"
         );
 
@@ -1952,32 +1972,31 @@ stderr: inherit
             let link = dir.path().join("broken.yaml");
             std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
             assert!(
-                !entry_vanished(&not_found(), &link),
+                !entry_vanished(&not_found(), &link).unwrap(),
                 "a dangling link must stay an invalid entry"
+            );
+
+            let valid_link = dir.path().join("resolving.yaml");
+            std::os::unix::fs::symlink(&replaced, &valid_link).unwrap();
+            assert!(
+                entry_vanished(&not_found(), &valid_link).unwrap(),
+                "a symlink whose target now resolves must refuse the reload"
             );
         }
 
         let denied = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
             .context("reading x");
         assert!(
-            !entry_vanished(&denied, &removed),
+            !entry_vanished(&denied, &removed).unwrap(),
             "only a NotFound read is checked for a vanished entry"
         );
-    }
 
-    #[test]
-    fn an_unreadable_config_directory_fails_a_reload() {
-        // A NUL byte fails the listing with InvalidInput on every platform, and as any user.
-        let loader = YamlConfigLoader {
-            dir: PathBuf::from("procmgr\0config"),
-        };
-
+        let _stop = crate::stop::testing::stop_after(0);
+        let err = entry_vanished(&not_found(), &removed)
+            .expect_err("a stop during the follow-up check must propagate its error");
         assert!(
-            loader.try_load().is_err(),
-            "a failed read must fail the reload, not read as an empty catalog"
+            crate::stop::is_stop_refusal(&err),
+            "stop error must remain detectable as a stop refusal: {err:#}"
         );
-        let catalog = loader.load();
-        assert!(catalog.processes.is_empty());
-        assert!(catalog.invalid.is_empty());
     }
 }
