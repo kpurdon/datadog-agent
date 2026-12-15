@@ -2009,8 +2009,8 @@
         },
         {
           "importpath": "github.com/redis/go-redis/v9",
-          "sha256": "42696e8ca12f06cbf1d87eb3bc39bbf9cc7221d169ab03c70205be8b28b32543",
-          "version": "v9.23.0"
+          "sha256": "60e8eae52af8f9081e8319561191b8fa9c46e862fb270a9bab61264c71fca6da",
+          "version": "v9.24.1"
         },
         {
           "importpath": "github.com/rickar/props",
