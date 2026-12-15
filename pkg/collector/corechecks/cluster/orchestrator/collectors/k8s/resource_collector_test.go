@@ -9,7 +9,10 @@ package k8s
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +48,7 @@ import (
 	model "github.com/DataDog/agent-payload/v5/process"
 	"github.com/DataDog/datadog-agent/comp/core"
 	taggerfxmock "github.com/DataDog/datadog-agent/comp/core/tagger/fx-mock"
+	taggertypes "github.com/DataDog/datadog-agent/comp/core/tagger/types"
 	workloadmeta "github.com/DataDog/datadog-agent/comp/core/workloadmeta/def"
 	workloadmetafxmock "github.com/DataDog/datadog-agent/comp/core/workloadmeta/fx-mock"
 	workloadmetamock "github.com/DataDog/datadog-agent/comp/core/workloadmeta/mock"
@@ -104,8 +108,12 @@ func TestResourceCollectorMetadata(t *testing.T) {
 		}),
 		builtin(orchestrator.K8sDaemonSet, kubernetes.DaemonSetKind, utilTypes.DaemonSetGroup, utilTypes.DaemonSetVersion, utilTypes.DaemonSetName, nil),
 		builtin(orchestrator.K8sDeployment, kubernetes.DeploymentKind, utilTypes.DeploymentGroup, utilTypes.DeploymentVersion, utilTypes.DeploymentName, nil),
-		// The Helm release setting is off by default.
-		builtin(orchestrator.K8sConfigMap, kubernetes.ConfigMapKind, utilTypes.ConfigMapGroup, utilTypes.ConfigMapVersion, utilTypes.HelmReleaseConfigMapName, manifestOnlyUnstable),
+		// The Helm release setting is off by default, and Helm releases have their own message size budget.
+		builtin(orchestrator.K8sConfigMap, kubernetes.ConfigMapKind, utilTypes.ConfigMapGroup, utilTypes.ConfigMapVersion, utilTypes.HelmReleaseConfigMapName, func(m *collectors.CollectorMetadata) {
+			manifestOnlyUnstable(m)
+			helmMaxMessageBytes := 4500000
+			m.SupportsManifestBuffering, m.MaxMessageBytes = false, &helmMaxMessageBytes
+		}),
 		builtin(orchestrator.K8sHorizontalPodAutoscaler, kubernetes.HorizontalPodAutoscalerKind, utilTypes.HpaGroup, utilTypes.HpaVersion, utilTypes.HpaName, nil),
 		builtin(orchestrator.K8sIngress, kubernetes.IngressKind, utilTypes.IngressGroup, utilTypes.IngressVersion, utilTypes.IngressName, nil),
 		builtin(orchestrator.K8sJob, kubernetes.JobKind, utilTypes.JobGroup, utilTypes.JobVersion, utilTypes.JobName, nil),
@@ -130,6 +138,14 @@ func TestResourceCollectorMetadata(t *testing.T) {
 		builtin(orchestrator.K8sVerticalPodAutoscaler, kubernetes.VerticalPodAutoscalerKind, utilTypes.VpaGroup, utilTypes.VpaVersion, utilTypes.VpaName, nil),
 		builtin(orchestrator.K8sEndpointSlice, "EndpointSlice", "discovery.k8s.io", "v1", "endpointslices", func(m *collectors.CollectorMetadata) {
 			manifestOnly(m)
+			m.IsGenericCollector = true
+		}),
+		builtin(orchestrator.K8sValidatingWebhookConfiguration, "ValidatingWebhookConfiguration", utilTypes.ValidatingWebhookConfigurationGroup, utilTypes.ValidatingWebhookConfigurationVersion, utilTypes.ValidatingWebhookConfigurationName, func(m *collectors.CollectorMetadata) {
+			manifestOnlyUnstable(m)
+			m.IsGenericCollector = true
+		}),
+		builtin(orchestrator.K8sMutatingWebhookConfiguration, "MutatingWebhookConfiguration", utilTypes.MutatingWebhookConfigurationGroup, utilTypes.MutatingWebhookConfigurationVersion, utilTypes.MutatingWebhookConfigurationName, func(m *collectors.CollectorMetadata) {
+			manifestOnlyUnstable(m)
 			m.IsGenericCollector = true
 		}),
 	}
@@ -291,6 +307,78 @@ func TestResourceCollectors(t *testing.T) {
 		"kind":       "EndpointSlice",
 		"metadata":   map[string]interface{}{"name": "slice", "namespace": "namespace", "uid": "slice-uid", "resourceVersion": "1"},
 	}}
+	validatingWebhook := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "admissionregistration.k8s.io/v1",
+		"kind":       "ValidatingWebhookConfiguration",
+		"metadata":   map[string]interface{}{"name": "validate-pods", "uid": "validate-pods-uid", "resourceVersion": "1"},
+		"webhooks": []interface{}{
+			map[string]interface{}{
+				"name":                    "validate.example.com",
+				"admissionReviewVersions": []interface{}{"v1"},
+				"failurePolicy":           "Fail",
+				"matchPolicy":             "Equivalent",
+				"sideEffects":             "None",
+				"timeoutSeconds":          int64(10),
+				"namespaceSelector": map[string]interface{}{
+					"matchLabels": map[string]interface{}{"env": "prod"},
+				},
+				"objectSelector": map[string]interface{}{
+					"matchLabels": map[string]interface{}{"app": "web"},
+				},
+				"rules": []interface{}{
+					map[string]interface{}{
+						"apiGroups":   []interface{}{""},
+						"apiVersions": []interface{}{"v1"},
+						"operations":  []interface{}{"CREATE", "UPDATE"},
+						"resources":   []interface{}{"pods"},
+						"scope":       "Namespaced",
+					},
+				},
+				"clientConfig": map[string]interface{}{
+					"service": map[string]interface{}{
+						"name":      "webhook-svc",
+						"namespace": "webhook-ns",
+						"path":      "/validate",
+						"port":      int64(443),
+					},
+				},
+			},
+		},
+	}}
+	mutatingWebhook := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "admissionregistration.k8s.io/v1",
+		"kind":       "MutatingWebhookConfiguration",
+		"metadata":   map[string]interface{}{"name": "mutate-pods", "uid": "mutate-pods-uid", "resourceVersion": "1"},
+		"webhooks": []interface{}{
+			map[string]interface{}{
+				"name":                    "mutate.example.com",
+				"admissionReviewVersions": []interface{}{"v1"},
+				"failurePolicy":           "Ignore",
+				"matchPolicy":             "Exact",
+				"reinvocationPolicy":      "IfNeeded",
+				"sideEffects":             "NoneOnDryRun",
+				"timeoutSeconds":          int64(5),
+				"namespaceSelector": map[string]interface{}{
+					"matchLabels": map[string]interface{}{"inject": "enabled"},
+				},
+				"objectSelector": map[string]interface{}{
+					"matchLabels": map[string]interface{}{"sidecar": "true"},
+				},
+				"rules": []interface{}{
+					map[string]interface{}{
+						"apiGroups":   []interface{}{""},
+						"apiVersions": []interface{}{"v1"},
+						"operations":  []interface{}{"CREATE"},
+						"resources":   []interface{}{"pods"},
+						"scope":       "Namespaced",
+					},
+				},
+				"clientConfig": map[string]interface{}{
+					"url": "https://mutator.example.com/mutate",
+				},
+			},
+		},
+	}}
 
 	type testCase struct {
 		object runtime.Object
@@ -375,15 +463,94 @@ func TestResourceCollectors(t *testing.T) {
 		// The VPA transformer requires a target.
 		utilTypes.VpaName + "/" + utilTypes.VpaVersion: {object: &vpav1.VerticalPodAutoscaler{ObjectMeta: meta("vpa"), Spec: vpav1.VerticalPodAutoscalerSpec{TargetRef: &autoscalingv1.CrossVersionObjectReference{Kind: "Deployment", Name: "deploy"}}}, metadataType: &model.CollectorVerticalPodAutoscaler{}},
 		"endpointslices/v1":                            {object: endpointSlice},
+		utilTypes.ValidatingWebhookConfigurationName + "/" + utilTypes.ValidatingWebhookConfigurationVersion: {
+			object: validatingWebhook,
+			manifest: map[string]interface{}{
+				"apiVersion": "admissionregistration.k8s.io/v1",
+				"kind":       "ValidatingWebhookConfiguration",
+				"metadata":   map[string]interface{}{"name": "validate-pods", "uid": "validate-pods-uid", "resourceVersion": "1"},
+				"webhooks": []interface{}{
+					map[string]interface{}{
+						"name":                    "validate.example.com",
+						"admissionReviewVersions": []interface{}{"v1"},
+						"failurePolicy":           "Fail",
+						"matchPolicy":             "Equivalent",
+						"sideEffects":             "None",
+						"timeoutSeconds":          float64(10),
+						"namespaceSelector": map[string]interface{}{
+							"matchLabels": map[string]interface{}{"env": "prod"},
+						},
+						"objectSelector": map[string]interface{}{
+							"matchLabels": map[string]interface{}{"app": "web"},
+						},
+						"rules": []interface{}{
+							map[string]interface{}{
+								"apiGroups":   []interface{}{""},
+								"apiVersions": []interface{}{"v1"},
+								"operations":  []interface{}{"CREATE", "UPDATE"},
+								"resources":   []interface{}{"pods"},
+								"scope":       "Namespaced",
+							},
+						},
+						"clientConfig": map[string]interface{}{
+							"service": map[string]interface{}{
+								"name":      "webhook-svc",
+								"namespace": "webhook-ns",
+								"path":      "/validate",
+								"port":      float64(443),
+							},
+						},
+					},
+				},
+			},
+		},
+		utilTypes.MutatingWebhookConfigurationName + "/" + utilTypes.MutatingWebhookConfigurationVersion: {
+			object: mutatingWebhook,
+			manifest: map[string]interface{}{
+				"apiVersion": "admissionregistration.k8s.io/v1",
+				"kind":       "MutatingWebhookConfiguration",
+				"metadata":   map[string]interface{}{"name": "mutate-pods", "uid": "mutate-pods-uid", "resourceVersion": "1"},
+				"webhooks": []interface{}{
+					map[string]interface{}{
+						"name":                    "mutate.example.com",
+						"admissionReviewVersions": []interface{}{"v1"},
+						"failurePolicy":           "Ignore",
+						"matchPolicy":             "Exact",
+						"reinvocationPolicy":      "IfNeeded",
+						"sideEffects":             "NoneOnDryRun",
+						"timeoutSeconds":          float64(5),
+						"namespaceSelector": map[string]interface{}{
+							"matchLabels": map[string]interface{}{"inject": "enabled"},
+						},
+						"objectSelector": map[string]interface{}{
+							"matchLabels": map[string]interface{}{"sidecar": "true"},
+						},
+						"rules": []interface{}{
+							map[string]interface{}{
+								"apiGroups":   []interface{}{""},
+								"apiVersions": []interface{}{"v1"},
+								"operations":  []interface{}{"CREATE"},
+								"resources":   []interface{}{"pods"},
+								"scope":       "Namespaced",
+							},
+						},
+						"clientConfig": map[string]interface{}{
+							"url": "https://mutator.example.com/mutate",
+						},
+					},
+				},
+			},
+		},
 	}
 
+	tagger := taggerfxmock.SetupFakeTagger(t)
 	deps := registry.Dependencies{
 		Config: mockconfig.New(t),
 		Store: fxutil.Test[workloadmetamock.Mock](t, fx.Options(
 			core.MockBundle(),
 			workloadmetafxmock.MockModule(workloadmeta.NewParams()),
 		)),
-		Tagger: taggerfxmock.SetupFakeTagger(t),
+		Tagger: tagger,
 	}
 
 	run := func(t *testing.T, tc testCase, collector *ResourceCollector) {
@@ -395,6 +562,9 @@ func TestResourceCollectors(t *testing.T) {
 			ExpectedResourcesProcessed: 1,
 			ExpectedMetadataMessages:   1,
 			ExpectedManifestMessages:   1,
+			SetupFn: func(rcfg *collectors.CollectorRunConfig) {
+				rcfg.Tagger = tagger
+			},
 			AssertionsFn: func(t *testing.T, _ *collectors.CollectorRunConfig, result *collectors.CollectorRunResult) {
 				if tc.cached != nil {
 					cached := collector.Informer().GetStore().List()
@@ -475,22 +645,55 @@ func TestResourceCollectors(t *testing.T) {
 	}
 
 	// Custom resources that API discovery selects have their own payload envelope.
-	t.Run("custom resource", func(t *testing.T) {
-		// Discovery sets the kind, which the manifest must carry.
-		entry, err := registry.CustomResource("widgets", "example.com/v1", "Widget")
-		require.NoError(t, err)
-		collector := NewResourceCollector(entry, entry.Versions[0], deps)
-		run(t, testCase{
-			object: &unstructured.Unstructured{Object: map[string]interface{}{
-				"apiVersion": "example.com/v1",
-				"kind":       "Widget",
-				"metadata":   map[string]interface{}{"name": "widget", "namespace": "namespace", "uid": "widget-uid", "resourceVersion": "1"},
-				"spec":       map[string]interface{}{"replicas": int64(3)},
-			}},
-			manifestType: &model.CollectorManifestCR{},
-			kind:         "Widget",
-		}, collector)
-	})
+	const (
+		namespace     = "namespace"
+		objectName    = "test-cr"
+		autoscalerTag = "kube_autoscaler_kind:horizontalpodautoscaler"
+	)
+	tagger.SetTags(taggertypes.NewKubernetesAutoscaledWorkloadEntityID("argo_rollout", namespace, objectName), "test", []string{autoscalerTag}, nil, nil, nil)
+	for _, test := range []struct {
+		name       string
+		apiVersion string
+		kind       string
+		resource   string
+		wantTags   []string
+	}{
+		// Argo Rollouts are the only custom resources currently supported for autoscaler tags.
+		{
+			name:       "argo rollout",
+			apiVersion: "argoproj.io/v1alpha1",
+			kind:       "Rollout",
+			resource:   "rollouts",
+			wantTags:   []string{autoscalerTag},
+		},
+		{
+			name:       "other custom resource",
+			apiVersion: "example.com/v1",
+			kind:       "Widget",
+			resource:   "widgets",
+			wantTags:   nil,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			uid := t.Name()
+			t.Cleanup(func() { orchestrator.KubernetesResourceCache.Delete(uid) })
+			// Discovery sets the kind, which the manifest must carry.
+			entry, err := registry.CustomResource(test.resource, test.apiVersion, test.kind)
+			require.NoError(t, err)
+			collector := NewResourceCollector(entry, entry.Versions[0], deps)
+			run(t, testCase{
+				object: &unstructured.Unstructured{Object: map[string]interface{}{
+					"apiVersion": test.apiVersion,
+					"kind":       test.kind,
+					"metadata":   map[string]interface{}{"name": objectName, "namespace": namespace, "uid": uid, "resourceVersion": "1"},
+					"spec":       map[string]interface{}{"replicas": int64(3)},
+				}},
+				manifestType: &model.CollectorManifestCR{},
+				kind:         test.kind,
+				manifestTags: test.wantTags,
+			}, collector)
+		})
+	}
 }
 
 // TestSecretCollectorFailsClosed checks that the Secret collector refuses to run when it cannot set the transform that
@@ -526,4 +729,49 @@ func TestSecretCollectorFailsClosed(t *testing.T) {
 	result, err = collector.Process(rcfg, []*metav1.PartialObjectMetadata{secret})
 	assert.Error(t, err)
 	assert.Nil(t, result)
+}
+
+// TestHelmReleaseConfigMapMessageBudget checks that Helm releases are chunked with their own message size budget.
+func TestHelmReleaseConfigMapMessageBudget(t *testing.T) {
+	cfg := mockconfig.New(t)
+	cfg.SetInTest("orchestrator_explorer.helm_releases.configmaps.max_message_bytes", 2000)
+
+	release := func(version, dataSize int) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            fmt.Sprintf("sh.helm.release.v1.my-app.v%d", version),
+				Namespace:       "namespace",
+				UID:             types.UID(fmt.Sprintf("uid-%d", version)),
+				ResourceVersion: "1",
+				Labels:          map[string]string{"owner": "helm", "name": "my-app", "version": strconv.Itoa(version)},
+			},
+			Data: map[string]string{"release": strings.Repeat("x", dataSize)},
+		}
+	}
+
+	orchestrator.KubernetesResourceCache.Flush()
+	t.Cleanup(orchestrator.KubernetesResourceCache.Flush)
+
+	collector := MustBuiltinCollector(utilTypes.HelmReleaseConfigMapName, utilTypes.ConfigMapVersion, registry.Dependencies{})
+	RunCollectorTest(t, CollectorTestConfig{
+		// Each release fits the budget alone but not with another one.
+		Resources:                  []runtime.Object{release(1, 1200), release(2, 1200), release(3, 1200)},
+		ExpectedResourcesListed:    3,
+		ExpectedResourcesProcessed: 3,
+		ExpectedMetadataMessages:   3,
+		ExpectedManifestMessages:   3,
+		AssertionsFn: func(t *testing.T, _ *collectors.CollectorRunConfig, result *collectors.CollectorRunResult) {
+			var uids [][]string
+			for _, message := range result.Result.ManifestMessages {
+				collectorManifest, ok := message.(*model.CollectorManifest)
+				require.True(t, ok)
+				var chunk []string
+				for _, manifest := range collectorManifest.Manifests {
+					chunk = append(chunk, manifest.Uid)
+				}
+				uids = append(uids, chunk)
+			}
+			assert.ElementsMatch(t, [][]string{{"uid-1"}, {"uid-2"}, {"uid-3"}}, uids)
+		},
+	}, collector)
 }
