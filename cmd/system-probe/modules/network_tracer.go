@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -75,6 +76,16 @@ func createNetworkTracerModule(_ *sysconfigtypes.Config, deps module.FactoryDepe
 			t.Stop()
 			cancel()
 			return nil, fmt.Errorf("create direct sender: %s", err)
+		}
+
+		if runtime.GOOS == "darwin" {
+			// we must create the poller here because eventmonitor is not supported on darwin
+			_, err := sender.NewDirectSenderPoller(deps.Log, deps.SysprobeConfig)
+			if err != nil {
+				t.Stop()
+				cancel()
+				return nil, fmt.Errorf("create direct sender poller: %s", err)
+			}
 		}
 	}
 
