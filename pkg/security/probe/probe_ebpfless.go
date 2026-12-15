@@ -257,7 +257,11 @@ func (p *EBPFLessProbe) maybeKillRacingProcess(cl *client, syscallMsg *ebpfless.
 		return
 	}
 
-	p.ebpfLessKiller.killRacingProcess(nsID, syscallMsg.PID)
+	p.ebpfLessKiller.killRacingProcess(ebpflessKillScope{
+		nsID:        nsID,
+		containerID: clContainerID,
+		cgroupID:    clCGroupID,
+	}, syscallMsg.PID, entryCreateTimeMillis(entry))
 }
 
 func copyFileAttributes(src *ebpfless.FileSyscallMsg, dst *model.FileEvent) {
