@@ -55,7 +55,7 @@ const (
 type collectorConfig struct {
 	computeDependencies bool
 	simplifyBomRefs     bool
-	usageIndex          bool // build the usage index of each SBOM
+	usageIndex          bool // build the usage index of each SBOM, and list the package files it reads
 }
 
 // Collector uses trivy to generate a SBOM
@@ -238,6 +238,7 @@ func (c *Collector) scanFSTrivyReport(ctx context.Context, path string, scanOpti
 	}
 	var unreadable unreadablePaths
 	report, fb, err := scanWithOSFallback(ctx, path, scanOptions, func(ctx context.Context, artifactOption artifact.Option) (*types.Report, error) {
+		artifactOption.PackageFiles = c.config.usageIndex
 		unreadable.watch(&artifactOption)
 		return ddtrivy.ScanRootFS(ctx, artifactOption, trivycache.NewMemoryCache(), path, artifactType)
 	})

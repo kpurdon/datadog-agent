@@ -26,6 +26,7 @@ import (
 func (c *Collector) scanImage(ctx context.Context, fanalImage ftypes.Image, scanOptions sbom.ScanOptions) (*Report, error) {
 	start := time.Now()
 	trivyReport, fb, err := scanWithOSFallback(ctx, fanalImage.Name(), scanOptions, func(ctx context.Context, artifactOption artifact.Option) (*types.Report, error) {
+		artifactOption.PackageFiles = c.config.usageIndex
 		cache := trivycache.NewMemoryCache()
 		imageArtifact, err := image2.NewArtifact(fanalImage, cache, artifactOption)
 		if err != nil {
