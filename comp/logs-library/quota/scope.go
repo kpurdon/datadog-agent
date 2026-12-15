@@ -388,6 +388,26 @@ func newExpr(root *scopeNode) *expr {
 	return x
 }
 
+// positiveLeaves returns the leaves not under a NOT.
+func (x *expr) positiveLeaves() []string {
+	var out []string
+	var walk func(*scopeNode)
+	walk = func(n *scopeNode) {
+		switch n.op {
+		case opLeaf:
+			if !slices.Contains(out, n.tag) {
+				out = append(out, n.tag)
+			}
+		case opAnd, opOr:
+			for _, k := range n.kids {
+				walk(k)
+			}
+		}
+	}
+	walk(x.root)
+	return out
+}
+
 // eval reports whether the expression holds when bit i of present is set iff leaves[i] is present.
 func (x *expr) eval(present leafMask) bool {
 	if x.table == nil {
