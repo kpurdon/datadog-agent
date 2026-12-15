@@ -125,7 +125,10 @@ func (r *containerResolver) process(eventBundle workloadmeta.EventBundle) {
 		if r.tagDuration > 0 {
 			currentTime := time.Now()
 			withinAgentStartingPeriod := pkgconfigsetup.StartTime.Add(r.tagDuration).After(currentTime)
-			if withinAgentStartingPeriod || container.State.StartedAt.Add(r.tagDuration).After(currentTime) {
+			// A container whose start time is unknown (e.g. containerd without
+			// kubelet) does not qualify for the tag window.
+			startedRecently := !container.State.StartedAt.IsZero() && container.State.StartedAt.Add(r.tagDuration).After(currentTime)
+			if withinAgentStartingPeriod || startedRecently {
 				if !idWrapper.alive {
 					k := containerID{id: idWrapper.id, alive: true}
 					delete(r.tagContainerIDs, k)

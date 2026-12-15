@@ -954,6 +954,33 @@ func TestGetContainersInfraTags(t *testing.T) {
 	}
 }
 
+// TestGetContainersZeroStateTimestamps verifies that a running container whose
+// runtime reported no state timestamps (containerd without kubelet) carries 0
+// for Started/Created instead of the zero time's year-1 Unix value.
+func TestGetContainersZeroStateTimestamps(t *testing.T) {
+	metadataProvider := fxutil.Test[workloadmetamock.Mock](t, fx.Options(
+		core.MockBundle(),
+		fx.Supply(context.Background()),
+		workloadmetafxmock.MockModule(workloadmeta.NewParams()),
+	))
+
+	fakeTagger := taggerfxmock.SetupFakeTaggerWithOverrides(t, map[string]interface{}{})
+	filter := workloadfilterfxmock.SetupMockFilter(t).GetContainerSharedMetricFilters()
+	containerProvider := NewContainerProvider(mock.NewMetricsProvider(), metadataProvider, filter, fakeTagger)
+
+	metadataProvider.Set(&workloadmeta.Container{
+		EntityID: workloadmeta.EntityID{Kind: workloadmeta.KindContainer, ID: "cID1"},
+		Runtime:  workloadmeta.ContainerRuntimeContainerd,
+		State:    workloadmeta.ContainerState{Running: true, Status: workloadmeta.ContainerStatusRunning},
+	})
+
+	processContainers, _, _, err := containerProvider.GetContainers(0, nil)
+	assert.NoError(t, err)
+	require.Len(t, processContainers, 1)
+	assert.Zero(t, processContainers[0].Started)
+	assert.Zero(t, processContainers[0].Created)
+}
+
 func compareResults(a, b interface{}) string {
 	return cmp.Diff(a, b,
 		cmpopts.SortSlices(func(x, y interface{}) bool {

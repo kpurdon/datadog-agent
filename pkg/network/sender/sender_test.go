@@ -40,6 +40,7 @@ import (
 	npcollectorimpl "github.com/DataDog/datadog-agent/comp/networkpath/npcollector/impl"
 	npmodel "github.com/DataDog/datadog-agent/comp/networkpath/npcollector/model"
 	"github.com/DataDog/datadog-agent/pkg/config/env"
+	pkgconfigsetup "github.com/DataDog/datadog-agent/pkg/config/setup"
 	"github.com/DataDog/datadog-agent/pkg/eventmonitor"
 	"github.com/DataDog/datadog-agent/pkg/network"
 	"github.com/DataDog/datadog-agent/pkg/network/dns"
@@ -782,6 +783,39 @@ func TestResolveDestinationContainerIDsReattributedTunnelLegs(t *testing.T) {
 	assert.Equal(t, "pod-b", conns[0].ContainerID.Dest.Get().(string))
 	require.NotNil(t, conns[1].ContainerID.Dest)
 	assert.Equal(t, "pod-a", conns[1].ContainerID.Dest.Get().(string))
+}
+
+// TestContainerResolverUnknownStartedAtDoesNotQualifyForTagging verifies
+// that a container whose start time the runtime never reported (containerd
+// without kubelet) does not enter the tagDuration tag window.
+func TestContainerResolverUnknownStartedAtDoesNotQualifyForTagging(t *testing.T) {
+	// Push the agent start time outside the tag window so only the
+	// containers' own start times can qualify them.
+	pkgconfigsetup.StartTime = time.Now().Add(-2 * time.Hour)
+	t.Cleanup(func() { pkgconfigsetup.StartTime = time.Now() })
+
+	r := newContainerResolver(nil, time.Hour)
+
+	recentlyStarted := &workloadmeta.Container{
+		EntityID: workloadmeta.EntityID{Kind: workloadmeta.KindContainer, ID: "recent"},
+		State:    workloadmeta.ContainerState{StartedAt: time.Now().Add(-time.Minute)},
+	}
+	unknownStart := &workloadmeta.Container{
+		EntityID: workloadmeta.EntityID{Kind: workloadmeta.KindContainer, ID: "unknown"},
+		State:    workloadmeta.ContainerState{},
+	}
+
+	r.process(workloadmeta.EventBundle{
+		Ch: make(chan struct{}),
+		Events: []workloadmeta.Event{
+			{Type: workloadmeta.EventTypeSet, Entity: recentlyStarted},
+			{Type: workloadmeta.EventTypeSet, Entity: unknownStart},
+		},
+	})
+
+	assert.True(t, r.shouldTagContainer(intern.GetByString("recent")))
+	assert.False(t, r.shouldTagContainer(intern.GetByString("unknown")),
+		"a container with unknown start time must not enter the tag window")
 }
 
 // keyPerDestCollector keys every connection by its own destination, so a decoded

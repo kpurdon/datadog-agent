@@ -149,8 +149,8 @@ func (p *containerProvider) GetContainers(cacheValidity time.Duration, previousC
 		processContainer := &model.Container{
 			Type:       convertContainerRuntime(container.Runtime),
 			Id:         container.ID,
-			Started:    container.State.StartedAt.Unix(),
-			Created:    container.State.CreatedAt.Unix(),
+			Started:    containerStateTimestampUnix(container.State.StartedAt),
+			Created:    containerStateTimestampUnix(container.State.CreatedAt),
 			Tags:       tags,
 			State:      convertContainerStatus(container.State.Status),
 			Health:     convertHealthStatus(container.State.Health),
@@ -328,6 +328,15 @@ func computeContainerNetworkStats(inStats *metrics.ContainerNetworkStats, previo
 	outStats.NetSentBps = float32(rateValue(outPreviousStats.NetworkSentBytes, previousStats.NetworkSentBytes, inStats.Timestamp, previousStats.NetworkStatsTimestamp))
 	outStats.NetRcvdPs = float32(rateValue(outPreviousStats.NetworkRcvdPackets, previousStats.NetworkRcvdPackets, inStats.Timestamp, previousStats.NetworkStatsTimestamp))
 	outStats.NetSentPs = float32(rateValue(outPreviousStats.NetworkSentPackets, previousStats.NetworkSentPackets, inStats.Timestamp, previousStats.NetworkStatsTimestamp))
+}
+
+// containerStateTimestampUnix reports 0 for an unknown container state
+// timestamp, so the payload never carries the zero time's year-1 Unix value.
+func containerStateTimestampUnix(ts time.Time) int64 {
+	if ts.IsZero() {
+		return 0
+	}
+	return ts.Unix()
 }
 
 func computeContainerAddrs(container *workloadmeta.Container) []*model.ContainerAddr {

@@ -158,8 +158,12 @@ func (p *Processor) run(sender sender.Sender, cacheValidity time.Duration) error
 }
 
 func (p *Processor) processContainer(sender sender.Sender, tags []string, container *workloadmeta.Container, containerStats *metrics.ContainerStats, collectionTime time.Time, ownerPod *workloadmeta.KubernetesPod) error {
-	if uptime := time.Since(container.State.StartedAt); uptime >= 0 {
-		p.sendMetric(sender.Gauge, "container.uptime", pointer.Ptr(uptime.Seconds()), tags)
+	// Skip the uptime gauge when the runtime reported no start time; the zero
+	// time would otherwise report the whole current era as uptime.
+	if !container.State.StartedAt.IsZero() {
+		if uptime := time.Since(container.State.StartedAt); uptime >= 0 {
+			p.sendMetric(sender.Gauge, "container.uptime", pointer.Ptr(uptime.Seconds()), tags)
+		}
 	}
 
 	if containerStats == nil {

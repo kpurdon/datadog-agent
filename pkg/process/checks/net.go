@@ -309,8 +309,11 @@ func (c *ConnectionsCheck) getContainersForExplicitTagging(currentConnections []
 			return false
 		}
 
-		// Either the container started less than `duration` ago, or the agent start time is within the `duration` window.
-		if withinAgentStartingPeriod || container.State.StartedAt.Add(duration).After(currentTime) {
+		// Either the container started less than `duration` ago, or the agent
+		// start time is within the `duration` window. A container whose start
+		// time is unknown (e.g. containerd without kubelet) does not qualify.
+		startedRecently := !container.State.StartedAt.IsZero() && container.State.StartedAt.Add(duration).After(currentTime)
+		if withinAgentStartingPeriod || startedRecently {
 			res[container.ID] = types.NewEntityID(types.ContainerID, container.ID)
 		}
 		// No need to actually return the container instance, as we already extracted the relevant information.

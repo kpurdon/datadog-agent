@@ -252,3 +252,23 @@ func TestProcessorRunPartialStats(t *testing.T) {
 	mockSender.AssertNumberOfCalls(t, "Rate", 0)
 	mockSender.AssertNumberOfCalls(t, "Gauge", 0)
 }
+
+// TestProcessorRunUnknownStartedAt verifies that the uptime gauge is not
+// emitted when the runtime reported no start time (containerd without
+// kubelet); the zero time must not surface as an era-long uptime.
+func TestProcessorRunUnknownStartedAt(t *testing.T) {
+	fakeTagger := taggerfxmock.SetupFakeTagger(t)
+
+	container := CreateContainerMeta("containerd", "cID201")
+	container.State.StartedAt = time.Time{}
+
+	containersStats := map[string]mock.ContainerEntry{
+		"cID201": mock.GetFullSampleContainerEntry(),
+	}
+
+	mockSender, processor, _ := CreateTestProcessor(t, []*workloadmeta.Container{container}, containersStats, GenericMetricsAdapter{}, nil, fakeTagger, false)
+	err := processor.Run(mockSender, 0)
+	assert.NoError(t, err)
+
+	mockSender.AssertMetricMissing(t, "Gauge", "container.uptime")
+}
