@@ -1,11 +1,12 @@
 ---
 fixes:
   - |
-    Fix container state timestamps that the container runtime does not report.
-    On hosts that run containerd without Kubernetes, the Agent no longer
-    reports the container creation time as the start time. The
-    ``container.uptime`` metric is skipped for containers whose start time is
-    unknown, and the process Agent reports 0 for unknown container start and
-    creation times instead of an invalid date. Connections from containers
-    whose start time is unknown no longer receive the extended connection
-    tags of the ``expected_tags_duration`` window.
+    Report container creation and start times only when the Agent knows them.
+    On Kubernetes, the Agent no longer reports the start time as the creation
+    time of a container. On hosts that run containerd without Kubernetes, it no
+    longer reports the creation time as the start time, the ``container.uptime``
+    metric is skipped for containers with an unknown start time, and the
+    process Agent reports 0 for unknown start and creation times instead of an
+    invalid date. Connections from containers with an unknown start time no
+    longer receive the extended connection tags of the
+    ``expected_tags_duration`` window.
