@@ -67,5 +67,17 @@
     "digest": "sha256:6d9db54eb3dd4c539ec7fa6791c1b31e1b2a043a29127a4ab0ca46baed57c214",
     "rc": false,
     "kind_version": "v0.33.0"
+  },
+  "v1.37.4": {
+    "tag": "v1.37.4",
+    "digest": "sha256:ce4e34a0980297805a1ec977a1da88fb300909e149ac7375e0fef1dbda716feb",
+    "rc": false,
+    "kind_version": "v0.33.0"
+  },
+  "v1.38.0-rc.1": {
+    "tag": "v1.38.0-rc.1",
+    "digest": "sha256:0b008457a4a0153147062e6a12f3011aa828d29a25b9898fa0aedc9a3cc82b53",
+    "rc": true,
+    "kind_version": "v0.33.0"
   }
 }

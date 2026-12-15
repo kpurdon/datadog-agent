@@ -1,7 +1,11 @@
 {
+  "1.38": {
+    "kind_version": "v0.33.0",
+    "node_image_version": "v1.38.0-rc.1@sha256:0b008457a4a0153147062e6a12f3011aa828d29a25b9898fa0aedc9a3cc82b53"
+  },
   "1.37": {
     "kind_version": "v0.32.0",
-    "node_image_version": "v1.37.3@sha256:6d9db54eb3dd4c539ec7fa6791c1b31e1b2a043a29127a4ab0ca46baed57c214"
+    "node_image_version": "v1.37.4@sha256:ce4e34a0980297805a1ec977a1da88fb300909e149ac7375e0fef1dbda716feb"
   },
   "1.36": {
     "kind_version": "v0.32.0",
