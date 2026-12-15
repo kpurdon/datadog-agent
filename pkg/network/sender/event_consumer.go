@@ -74,6 +74,7 @@ func (d *directSenderConsumer) EventTypes() []model.EventType {
 
 // Start implements eventmonitor.EventConsumer
 func (d *directSenderConsumer) Start() error {
+	d.log.Debug("direct sender consumer started")
 	return d.loadCurrentProcesses()
 }
 

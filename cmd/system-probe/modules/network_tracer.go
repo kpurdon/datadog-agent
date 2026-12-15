@@ -12,14 +12,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/DataDog/datadog-agent/pkg/eventmonitor"
 	"github.com/DataDog/datadog-agent/pkg/network"
 	networkconfig "github.com/DataDog/datadog-agent/pkg/network/config"
 	"github.com/DataDog/datadog-agent/pkg/network/encoding/marshal"
+	"github.com/DataDog/datadog-agent/pkg/network/events"
 	"github.com/DataDog/datadog-agent/pkg/network/sender"
 	"github.com/DataDog/datadog-agent/pkg/network/tracer"
 	"github.com/DataDog/datadog-agent/pkg/system-probe/api/module"
@@ -61,6 +62,7 @@ func createNetworkTracerModule(_ *sysconfigtypes.Config, deps module.FactoryDepe
 	}
 
 	var connsSender sender.Sender
+	var dsConsumer eventmonitor.EventConsumer
 	if ncfg.DirectSend {
 		connsSender, err = sender.New(ctx, t, sender.Dependencies{
 			Config:         deps.CoreConfig,
@@ -78,9 +80,9 @@ func createNetworkTracerModule(_ *sysconfigtypes.Config, deps module.FactoryDepe
 			return nil, fmt.Errorf("create direct sender: %s", err)
 		}
 
-		if runtime.GOOS == "darwin" {
-			// we must create the poller here because eventmonitor is not supported on darwin
-			_, err := sender.NewDirectSenderPoller(deps.Log, deps.SysprobeConfig)
+		if !events.Initialized() {
+			// we must create the poller here because eventmonitor is not supported
+			dsConsumer, err = sender.NewDirectSenderPoller(deps.Log, deps.SysprobeConfig)
 			if err != nil {
 				t.Stop()
 				cancel()
@@ -95,6 +97,7 @@ func createNetworkTracerModule(_ *sysconfigtypes.Config, deps module.FactoryDepe
 		connsSender: connsSender,
 		ctx:         ctx,
 		cancelFunc:  cancel,
+		dsConsumer:  dsConsumer,
 	}, nil
 }
 
@@ -107,6 +110,8 @@ type networkTracer struct {
 	connsSender  sender.Sender
 	ctx          context.Context
 	cancelFunc   context.CancelFunc
+
+	dsConsumer eventmonitor.EventConsumer
 }
 
 func (nt *networkTracer) GetStats() map[string]any {
@@ -252,6 +257,9 @@ func (nt *networkTracer) Close() {
 	// the tracer to wind down first so that wait stays within the budget we
 	// are given to stop.
 	nt.tracer.PrepareStop()
+	if nt.dsConsumer != nil {
+		nt.dsConsumer.Stop()
+	}
 	if nt.connsSender != nil {
 		nt.connsSender.Stop()
 	}
