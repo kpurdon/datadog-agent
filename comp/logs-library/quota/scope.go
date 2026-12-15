@@ -388,23 +388,25 @@ func newExpr(root *scopeNode) *expr {
 	return x
 }
 
-// positiveLeaves returns the leaves not under a NOT.
+// positiveLeaves returns the leaves under an even number of NOTs.
 func (x *expr) positiveLeaves() []string {
 	var out []string
-	var walk func(*scopeNode)
-	walk = func(n *scopeNode) {
+	var walk func(*scopeNode, bool)
+	walk = func(n *scopeNode, negated bool) {
 		switch n.op {
 		case opLeaf:
-			if !slices.Contains(out, n.tag) {
+			if !negated && !slices.Contains(out, n.tag) {
 				out = append(out, n.tag)
 			}
-		case opAnd, opOr:
+		case opNot:
+			walk(n.kids[0], !negated)
+		default:
 			for _, k := range n.kids {
-				walk(k)
+				walk(k, negated)
 			}
 		}
 	}
-	walk(x.root)
+	walk(x.root, false)
 	return out
 }
 

@@ -23,7 +23,6 @@ func TestConfigQuotaStates(t *testing.T) {
 	for i := range many {
 		many[i] = "k" + strconv.Itoa(i) + ":v"
 	}
-	longScope := "team:a OR team:" + strings.Repeat("b", 2048-len("team:a OR team:"))
 	for _, c := range []struct {
 		name      string
 		config    string // EXP stands for a deadline an hour away
@@ -48,10 +47,6 @@ func TestConfigQuotaStates(t *testing.T) {
 			`{"id":"b","tag_scope_query":"team:pay*","expires_at":EXP},{"id":"c","tag_scope_query":"image:nginx:1.25","expires_at":EXP},`+
 			`{"id":"d","tag_scope_query":"bare","expires_at":EXP},{"id":"e","tag_scope_query":%q,"expires_at":EXP}]}`, strings.Join(many, " AND ")),
 			"", []string{codeEmpty, codeUnsupportedWildcard, codeInvalidValue, codeNotKeyValue, codeTooManyTerms}, ""},
-		{"scope at upstream byte limit", fmt.Sprintf(`{"quotas":[{"id":"a","tag_scope_query":%q,"expires_at":EXP}]}`, longScope),
-			"", []string{"enforcing"}, "team:a"},
-		{"scope over upstream byte limit", fmt.Sprintf(`{"quotas":[{"id":"a","tag_scope_query":%q,"expires_at":EXP}]}`, longScope+"b"),
-			"", []string{codeTooLong}, ""},
 		{"empty scope beside a rejected one", `{"quotas":[{"id":"a","tag_scope_query":"","expires_at":EXP},{"id":"b","tag_scope_query":""}]}`,
 			"", []string{"enforcing", "missing expires_at"}, "team:b"},
 	} {

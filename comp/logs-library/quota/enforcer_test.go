@@ -216,6 +216,18 @@ func TestStats(t *testing.T) {
 	assert.EqualValues(t, 1, q2.DroppedEvents)
 }
 
+func TestPositiveLeaves(t *testing.T) {
+	for in, want := range map[string][]string{
+		"team:a AND NOT env:prod":           {"team:a"},
+		"NOT (NOT team:a) OR NOT service:x": {"team:a"},
+		"NOT (team:a OR NOT env:prod)":      {"env:prod"},
+	} {
+		x, err := compileScope(in)
+		require.NoError(t, err, in)
+		assert.Equal(t, want, x.positiveLeaves(), in)
+	}
+}
+
 func TestSetHostTagsRebuildsOnlyOnChange(t *testing.T) {
 	now := t0
 	e := newTestEnforcer(&now)
