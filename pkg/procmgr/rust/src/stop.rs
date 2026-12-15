@@ -103,9 +103,8 @@ const CALL_DEADLINE: Duration = Duration::from_secs(2);
 
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// Most admitted reads and discards for one path, running or blocked. A second reader exists so a
-/// retry after [`RETRY_AFTER`] can read a replaced file while the first stays blocked on the old
-/// inode.
+/// Most admitted reads for one path, running or blocked. A second reader exists so a retry after
+/// [`RETRY_AFTER`] can read a replaced file while the first stays blocked on the old inode.
 const MAX_BLOCKED_PER_PATH: usize = 2;
 
 const MAX_BLOCKED_TOTAL: usize = 32;
@@ -165,8 +164,9 @@ pub(crate) fn is_stop_refusal(err: &anyhow::Error) -> bool {
 
 /// Runs `op` for `path` on a helper thread until it returns, [`CALL_DEADLINE`] passes or a stop is
 /// requested. A call that gives up leaves its thread blocked and `path` refused for
-/// [`RETRY_AFTER`]. A refusal or timeout is `TimedOut`, a stop is `Interrupted`, never `NotFound`.
-/// A result that is ready when a stop is seen is discarded. The error does not name the path.
+/// [`RETRY_AFTER`]. Returns `TimedOut` on refusal or timeout, `Interrupted` on a stop, `Other` if
+/// the helper ends without a result, or the thread-spawn error (never `NotFound`). A result that
+/// is ready when a stop is seen is discarded. The error does not name the path.
 pub(crate) fn bounded<T: Send + 'static>(
     path: &Path,
     op: impl FnOnce() -> T + Send + 'static,
