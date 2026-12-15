@@ -35,23 +35,12 @@ var _ eventmonitor.EventConsumer = &directSenderConsumer{}
 // this is necessary due to the out-of-order initialization between CNM and Event Monitor.
 var directSenderConsumerInstance atomic.Pointer[directSenderConsumer]
 
-// NewDirectSenderConsumer creates the direct sender consumer and returns it for event monitor registration
-func NewDirectSenderConsumer(em EventConsumerRegistry, log log.Component, sysprobeconfig sysprobeconfig.Component) (eventmonitor.EventConsumer, error) {
-	dsc := newDirectSenderConsumer(log, sysprobeconfig)
-	err := em.AddEventConsumerHandler(dsc)
-	if err != nil {
-		return nil, err
-	}
-	directSenderConsumerInstance.Store(dsc)
-	return dsc, nil
-}
-
 // NewDirectSenderPoller creates the direct sender consumer using manual process polling
-func NewDirectSenderPoller(log log.Component, sysprobeconfig sysprobeconfig.Component) error {
+func NewDirectSenderPoller(log log.Component, sysprobeconfig sysprobeconfig.Component) (eventmonitor.EventConsumer, error) {
 	dsc := newDirectSenderConsumer(log, sysprobeconfig)
 	dsc.fetchProcesses = true
 	directSenderConsumerInstance.Store(dsc)
-	return nil
+	return dsc, nil
 }
 
 // ID implements eventmonitor.EventConsumer and eventmonitor.EventConsumerHandler

@@ -6,15 +6,22 @@
 package sender
 
 import (
+	"errors"
 	"sync"
 	"time"
 
 	log "github.com/DataDog/datadog-agent/comp/core/log/def"
 	sysprobeconfig "github.com/DataDog/datadog-agent/comp/core/sysprobeconfig/def"
+	"github.com/DataDog/datadog-agent/pkg/eventmonitor"
 	"github.com/DataDog/datadog-agent/pkg/process/procutil"
 	"github.com/DataDog/datadog-agent/pkg/security/secl/model"
 	ddos "github.com/DataDog/datadog-agent/pkg/util/os"
 )
+
+// NewDirectSenderConsumer creates the direct sender consumer and returns it for event monitor registration
+func NewDirectSenderConsumer(_ EventConsumerRegistry, _ log.Component, _ sysprobeconfig.Component) (eventmonitor.EventConsumer, error) {
+	return nil, errors.New("direct sender consumer is not supported on this platform")
+}
 
 type directSenderConsumer struct {
 	log       log.Component
@@ -38,12 +45,12 @@ func newDirectSenderConsumer(log log.Component, sysprobeconfig sysprobeconfig.Co
 		extractor:            newServiceExtractor(sysprobeconfig),
 		processNameExtractor: newProcessNameExtractor(),
 		pidAliveFunc:         ddos.PidExists,
-		fetchProcesses:       true,
 	}
 }
 
 // Copy implements eventmonitor.EventConsumerHandler
 func (d *directSenderConsumer) Copy(_ *model.Event) any {
+	// not expected to use be used on darwin, because event_monitor is not supported
 	return nil
 }
 

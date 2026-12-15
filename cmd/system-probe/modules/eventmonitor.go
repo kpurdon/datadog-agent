@@ -118,7 +118,7 @@ func createEventMonitorModule(_ *sysconfigtypes.Config, deps module.FactoryDepen
 				}
 			}
 		} else if ncfg.DirectSend {
-			err := sender.NewDirectSenderPoller(deps.Log, deps.SysprobeConfig)
+			_, err := sender.NewDirectSenderPoller(deps.Log, deps.SysprobeConfig)
 			if err != nil {
 				return nil, err
 			}
