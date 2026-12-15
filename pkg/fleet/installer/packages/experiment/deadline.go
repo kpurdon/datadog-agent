@@ -3,9 +3,9 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2016-present Datadog, Inc.
 
-//go:build darwin
+//go:build !windows
 
-package launchd
+package experiment
 
 import (
 	"errors"
@@ -19,7 +19,7 @@ import (
 
 // Deadline is a wall-clock bound on an experiment, persisted to disk so it survives a restart of
 // whichever process enforces it. It is the only coverage for an experiment that is alive but hung:
-// launchd reports a job that exits, nothing else.
+// the service managers the installer drives report a unit that exits, nothing else.
 //
 // The root unit supervisor and the experiment hooks act on what this file says, so it is only trusted when
 // it and the directory holding it are owned by OwnerUID and writable by nobody else: a file another
@@ -85,8 +85,7 @@ func (d Deadline) readRaw() (string, error) {
 
 // Write persists a deadline of now+window, to the nanosecond so that no two writes persist the
 // same value (see Read). The write goes to a temporary file in the same directory and is renamed
-// into place, matching the convention Job.Write uses for job definitions, so neither a reader nor a power
-// loss can leave a partially written deadline.
+// into place, so neither a reader nor a power loss can leave a partially written deadline.
 func (d Deadline) Write(window time.Duration) error {
 	return d.write(time.Now().Add(window).Format(time.RFC3339Nano))
 }
