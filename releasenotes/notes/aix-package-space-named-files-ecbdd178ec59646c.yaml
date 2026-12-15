@@ -1,0 +1,7 @@
+---
+fixes:
+  - |
+    On AIX, ship the packaged files whose names contain spaces or parentheses
+    (previously silently dropped). In particular, a missing
+    ``Lorem ipsum.txt`` vendored in setuptools broke every Python source
+    build with the embedded pip, which failed at ``import setuptools``.
