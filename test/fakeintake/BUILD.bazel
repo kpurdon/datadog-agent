@@ -45,6 +45,7 @@ image_push(
     image = ":image",
     registry = "registry.ddbuild.io",
     repository = "ci/datadog-agent/fakeintake",
+    visibility = ["//test/fakeintake/version:__pkg__"],
 )
 
 image_load(

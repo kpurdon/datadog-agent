@@ -4,13 +4,15 @@ docker_build_fakeintake:
   stage: container_build
   rules:
     - !reference [.except_light_pipeline]
-    - !reference [.on_fakeintake_changes]
-    - !reference [.on_fakeintake_changes_on_main]
-    - !reference [.on_fakeintake_changes_on_release_branch]
+    - when: on_success
   variables:
     TARGET: registry.ddbuild.io/ci/datadog-agent/fakeintake:v${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}
   script:
-    - bazel run //test/fakeintake:push -- --tag="${TARGET##*:}"
+    - if [[ $CI_COMMIT_BRANCH == main && $CI_PROJECT_NAMESPACE == DataDog ]]; then LATEST=--latest; fi
+    - bazel run //test/fakeintake/version:publish_if_missing -- --tag="${TARGET##*:}" ${LATEST:-} | tee fakeintake.env
+  artifacts:
+    reports:
+      dotenv: fakeintake.env
   retry: 2
 
 docker_sign_fakeintake:
@@ -26,6 +28,8 @@ docker_sign_fakeintake:
       aud: image-integrity
   variables:
     TARGET: !reference [docker_build_fakeintake, variables, TARGET]
+  before_script:
+    - if [[ $FAKEINTAKE_PUSHED == false ]]; then echo "Nothing pushed to sign"; exit 0; fi
   script:
     - DIGEST=$(crane digest ${TARGET})
     - ddsign sign ${TARGET}@${DIGEST}

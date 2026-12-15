@@ -526,13 +526,6 @@ variables:
     - .gitlab/deploy/container_build/fakeintake.yml
     - .gitlab/deploy/dev_container_deploy/fakeintake.yml
 
-# fakeintake changes that rebuild the published image.
-.fakeintake_image_paths: &fakeintake_image_paths
-  paths:
-    - test/fakeintake/version/VERSION # image digest, kept current by //test/fakeintake/version:write_version
-    - .gitlab/deploy/container_build/fakeintake.yml
-    - .gitlab/deploy/dev_container_deploy/fakeintake.yml
-
 # Paths that impact the final build artifacts (rpm, deb, docker images, etc.)
 # Used to conditionally skip expensive tests like SMP when only non-artifact files change
 # like documentation, CI config, e2e tests.
@@ -1044,13 +1037,6 @@ workflow:
   - <<: *if_disable_e2e_tests
     when: never
   - !reference [.except_light_pipeline]
-  # Fakeintake server change: run e2e against the built v<sha> override image.
-  - changes:
-      <<: *fakeintake_image_paths
-      compare_to: $COMPARE_TO_BRANCH
-    variables:
-      E2E_FAKEINTAKE_IMAGE_OVERRIDE: "public.ecr.aws/datadog/fakeintake:v$CI_COMMIT_SHORT_SHA"
-    when: on_success
   - <<: *if_run_all_e2e_tests
     when: on_success
   - <<: *if_main_branch
@@ -1059,8 +1045,8 @@ workflow:
     when: on_success
   - if: $CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$/
     when: on_success
-  # Other fakeintake changes (client/CLI/docs) don't rebuild the image but do
-  # compile into the test binaries — run e2e against the pinned image (no override).
+  # fakeintake changes (server/client/CLI/docs) rebuild the image or compile into the test binaries —
+  # run e2e against the image built from the sources.
   - changes:
       <<: *fakeintake_paths
       compare_to: $COMPARE_TO_BRANCH
@@ -1098,7 +1084,7 @@ workflow:
       compare_to: $COMPARE_TO_BRANCH
     when: on_success
 
-# fakeintake changes (and the override) are handled by .on_e2e_main_release_or_rc.
+# fakeintake changes are handled by .on_e2e_main_release_or_rc.
 .on_e2e_or_fakeintake_changes_or_manual:
   - !reference [.on_e2e_main_release_or_rc]
   - changes:
@@ -1398,23 +1384,6 @@ workflow:
       paths:
         - .go-version
       compare_to: $COMPARE_TO_BRANCH
-
-# Gates build/publish/version-check jobs on image-rebuilding (server) changes.
-# The e2e override is set in .on_e2e_main_release_or_rc, not here.
-.on_fakeintake_changes:
-  - changes:
-      <<: *fakeintake_image_paths
-      compare_to: $COMPARE_TO_BRANCH
-
-.on_fakeintake_changes_on_main:
-  - changes:
-      <<: *fakeintake_image_paths
-    <<: *if_main_branch
-
-.on_fakeintake_changes_on_release_branch:
-  - changes:
-      <<: *fakeintake_image_paths
-    <<: *if_release_branch
 
 .fast_tests_variables_named_branches:
   - <<: *if_main_branch

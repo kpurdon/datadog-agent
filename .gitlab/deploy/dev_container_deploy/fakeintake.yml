@@ -1,65 +1,34 @@
 ---
+# Publishes fakeintake:<digest> whenever registry.datadoghq.com misses the digest of the image built
+# from the pipeline's sources, which e2e tests pull by digest.
 publish_fakeintake:
   extends: .docker_publish_job_definition
   stage: dev_container_deploy
   rules:
     - !reference [.except_light_pipeline]
-    - !reference [.on_fakeintake_changes]
-  needs:
-    - job: docker_build_fakeintake
-      optional: false
-    - job: docker_sign_fakeintake
-      optional: false
-  variables:
-    IMG_SOURCES: registry.ddbuild.io/ci/datadog-agent/fakeintake:v${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}
-    IMG_DESTINATIONS: fakeintake:v${CI_COMMIT_SHORT_SHA}
-    IMG_MERGE_STRATEGY: none # preserve hermetically built digest
-    IMG_REGISTRIES: public
-    IMG_SIGNING: "false"
-
-publish_fakeintake_latest:
-  extends: .docker_publish_job_definition
-  stage: dev_container_deploy
-  rules:
-    - if: $CI_PROJECT_NAMESPACE != "DataDog"
-      when: never
-    - !reference [.except_light_pipeline]
-    - !reference [.on_fakeintake_changes_on_main]
-  needs:
-    - job: docker_build_fakeintake
-      optional: false
-    - job: docker_sign_fakeintake
-      optional: false
-  variables:
-    IMG_SOURCES: registry.ddbuild.io/ci/datadog-agent/fakeintake:v${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}
-    IMG_DESTINATIONS: fakeintake:latest
-    IMG_MERGE_STRATEGY: none # preserve hermetically built digest
-    IMG_REGISTRIES: public
-    IMG_SIGNING: "false"
-
-# Publishes the pinned tag (fakeintake:<VERSION>) from main and release branches,
-# when the VERSION file changes.
-publish_fakeintake_pinned:
-  extends: .docker_publish_job_definition
-  stage: dev_container_deploy
-  rules:
-    - !reference [.except_light_pipeline]
-    # if_*_branch inlined: YAML anchors are file-local (only !reference is cross-file).
-    # No compare_to: it defaults to main, so on main it would be a main-vs-main diff that
-    # never matches; the default diff vs the previous commit detects the merge's VERSION update.
-    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH =~ /^[0-9]+\.[0-9]+\.x$/
-      changes:
-        paths:
-          - test/fakeintake/version/VERSION
+    - when: on_success
   needs:
     - job: docker_build_fakeintake
       optional: false
     - job: docker_sign_fakeintake
       optional: false
   before_script:
-    - export IMG_DESTINATIONS="fakeintake:$(cat test/fakeintake/version/VERSION)"
+    - if [[ $FAKEINTAKE_PUBLISHED == true ]]; then echo "$FAKEINTAKE_DIGEST is already published"; exit 0; fi
+    - export IMG_DESTINATIONS="fakeintake:${FAKEINTAKE_DIGEST#sha256:}"
   variables:
     IMG_SOURCES: registry.ddbuild.io/ci/datadog-agent/fakeintake:v${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}
     IMG_MERGE_STRATEGY: none # preserve hermetically built digest
     IMG_REGISTRIES: public
     IMG_SIGNING: "false"
+
+publish_fakeintake_latest:
+  extends: publish_fakeintake
+  rules:
+    - if: $CI_PROJECT_NAMESPACE != "DataDog"
+      when: never
+    - !reference [.except_light_pipeline]
+    - !reference [.on_main]
+  before_script:
+    - if [[ $FAKEINTAKE_LATEST_CURRENT == true ]]; then echo "fakeintake:latest is already $FAKEINTAKE_DIGEST"; exit 0; fi
+  variables:
+    IMG_DESTINATIONS: fakeintake:latest
