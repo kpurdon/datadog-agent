@@ -43,6 +43,7 @@ import (
 	"github.com/DataDog/datadog-agent/pkg/network/dns"
 	"github.com/DataDog/datadog-agent/pkg/process/util"
 	"github.com/DataDog/datadog-agent/pkg/process/util/api"
+	evmodel "github.com/DataDog/datadog-agent/pkg/security/secl/model"
 	"github.com/DataDog/datadog-agent/pkg/util/fxutil"
 	utilintern "github.com/DataDog/datadog-agent/pkg/util/intern"
 )
@@ -487,11 +488,12 @@ func TestNetworkConnectionTagsWithService(t *testing.T) {
 	dsch := dsc.(eventmonitor.EventConsumerHandler)
 
 	proc := process{
-		Pid:     p[0].Pid,
-		Cmdline: []string{"my-server.sh"},
-		Cwd:     t.TempDir(),
-		Comm:    "my-server.sh",
-		Exe:     "/usr/bin/bash",
+		Pid:       p[0].Pid,
+		Cmdline:   []string{"my-server.sh"},
+		Cwd:       t.TempDir(),
+		Comm:      "my-server.sh",
+		Exe:       "/usr/bin/bash",
+		EventType: evmodel.ExecEventType,
 	}
 	dsch.HandleEvent(proc)
 
