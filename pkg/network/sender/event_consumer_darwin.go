@@ -48,7 +48,6 @@ func (d *directSenderConsumer) Copy(_ *model.Event) any {
 }
 
 func (d *directSenderConsumer) handleNewProcess(_ *process) {
-	return
 }
 
 func (d *directSenderConsumer) collectProcesses() error {
