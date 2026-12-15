@@ -5441,7 +5441,7 @@ properties:
           anomaly_reordering_window:
             node_type: setting
             type: string
-            default: 0s
+            default: 10m
             format: duration
             description: >
               How far back late anomalies can revise the score. Use whole
@@ -5699,6 +5699,8 @@ properties:
           bocpd:
             node_type: section
             type: object
+            deprecated: true
+            comment: deprecated, use anomaly_detection.metric_pipeline.stable.bocpd
             properties:
               enabled:
                 node_type: setting
@@ -5723,6 +5725,8 @@ properties:
           holt_residual:
             node_type: section
             type: object
+            deprecated: true
+            comment: deprecated, use anomaly_detection.metric_pipeline.linear.holt_residual
             properties:
               enabled:
                 node_type: setting
@@ -5790,6 +5794,8 @@ properties:
           scanmw:
             node_type: section
             type: object
+            deprecated: true
+            comment: deprecated, use anomaly_detection.metric_pipeline.stable.scanmw
             properties:
               enabled:
                 node_type: setting
@@ -5806,6 +5812,8 @@ properties:
           scanwelch:
             node_type: section
             type: object
+            deprecated: true
+            comment: deprecated, use anomaly_detection.metric_pipeline.stable.scanwelch
             properties:
               enabled:
                 node_type: setting
@@ -5834,6 +5842,8 @@ properties:
           tukey_biweight:
             node_type: section
             type: object
+            deprecated: true
+            comment: deprecated, the metric pipeline no longer uses standalone TukeyBiweight
             properties:
               enabled:
                 node_type: setting
@@ -6233,9 +6243,9 @@ properties:
           enabled:
             node_type: setting
             type: boolean
-            default: false
-            comment: Run only the kind-routed metric pipeline. Legacy detectors remain the
-              default.
+            default: true
+            comment: Run the kind-routed metric pipeline by default when Anomaly
+              Detection is enabled. Legacy metric detectors are deprecated and ignored.
           anomaly_cutoff:
             node_type: setting
             type: boolean
